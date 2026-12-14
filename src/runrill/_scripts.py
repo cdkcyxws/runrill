@@ -242,6 +242,14 @@ redis.call('XACK', KEYS[1], 'workers', ARGV[1])
 return redis.call('XDEL', KEYS[1], ARGV[1])
 """
 
+RETIRE = """
+local entries = redis.call('XPENDING', KEYS[1], 'workers', '-', '+', 1, ARGV[1])
+if #entries == 0 then
+    redis.call('XGROUP', 'DELCONSUMER', KEYS[1], 'workers', ARGV[1])
+end
+return #entries
+"""
+
 DEAD = """
 local t = redis.call('TIME')
 local now = t[1] * 1000 + math.floor(t[2] / 1000)
