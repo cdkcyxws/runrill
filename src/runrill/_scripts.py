@@ -79,7 +79,13 @@ if redis.call('EXISTS', job) == 1 then return id end
 if redis.call('XLEN', ready) + redis.call('ZCARD', scheduled) >= tonumber(limit) then
     return 'full'
 end
-queue(id, 1)
+local due = tonumber(ARGV[6]) + now * tonumber(ARGV[7])
+if due > now then
+    redis.call('ZADD', scheduled, due, id)
+    redis.call('HSET', job, 'status', 'scheduled', 'gen', 1, 'due', due)
+else
+    queue(id, 1)
+end
 redis.call('HSET', job, 'v', 1, 'body', body, 'created', now, 'parent', parent,
     'attempt', 0, 'fence', 0, 'lost', 0, 'idem', fingerprint ~= '' and idem or '')
 if fingerprint ~= '' then redis.call('SET', idem, fingerprint .. id) end
@@ -103,6 +109,7 @@ if broken(id) then
 end
 local fence = tonumber(field('fence')) + 1
 local attempt = tonumber(field('attempt')) + 1
+redis.call('HDEL', job, 'progress')
 redis.call('HSET', job, 'status', 'running', 'owner', owner, 'token', token,
     'started', now, 'until', now + lease, 'attempt', attempt, 'fence', fence)
 redis.call('ZADD', leases, now + lease, id)
@@ -117,7 +124,7 @@ if not owns() then return 0 end
 local expires = now + ARGV[7]
 redis.call('ZADD', leases, expires, ARGV[1])
 redis.call('HSET', job, 'until', expires)
-return 1
+return field('cancel') and 2 or 1
 """
 )
 
@@ -125,7 +132,25 @@ FINISH = (
     COMMON
     + """
 if not owns() then return 0 end
-terminal(ARGV[1], ARGV[7], ARGV[8], ARGV[9])
+local id, status, result, ttl = ARGV[1], ARGV[7], ARGV[8], ARGV[9]
+local retries = tonumber(field('retries') or '0')
+if field('cancel') then
+    terminal(id, 'cancelled', 'cancelled', ttl)
+elseif status == 'failed' and (result == 'handler_error' or result == 'timeout')
+        and retries < tonumber(ARGV[10] or '0') then
+    local delay = math.min(86400000, tonumber(ARGV[11]) * 2 ^ retries)
+    local due = now + delay
+    local gen = tonumber(field('gen')) + 1
+    record(result)
+    redis.call('ZADD', scheduled, due, id)
+    redis.call('ZREM', leases, id)
+    redis.call('HSET', job, 'status', 'retry_wait', 'due', due,
+        'gen', gen, 'retries', retries + 1)
+    redis.call('HDEL', job, 'mid', 'owner', 'token', 'until')
+    ack(ARGV[2])
+else
+    terminal(id, status, result, ttl)
+end
 return 1
 """
 )
@@ -148,7 +173,9 @@ if tonumber(field('until')) > now then
     redis.call('ZADD', leases, field('until'), id)
     return 0
 end
-if broken(id) then
+if field('cancel') then
+    terminal(id, 'cancelled', 'cancelled', ttl)
+elseif broken(id) then
     terminal(id, 'failed', 'invalid_index', ttl)
 elseif tonumber(field('lost')) >= 3 then
     terminal(id, 'failed', 'lease_expired', ttl)
@@ -163,6 +190,49 @@ else
     ack(mid)
 end
 return 1
+"""
+)
+
+PROMOTE = (
+    COMMON
+    + """
+local id = ARGV[1]
+if field('status') ~= 'scheduled' and field('status') ~= 'retry_wait' then
+    redis.call('ZREM', scheduled, id)
+    return 0
+end
+if tonumber(field('due')) > now then return 0 end
+queue(id, field('gen'))
+redis.call('ZREM', scheduled, id)
+return 1
+"""
+)
+
+CANCEL = (
+    COMMON
+    + """
+local state = field('status')
+if not state then return -1 end
+if field('v') ~= '1' then return -2 end
+if state == 'running' then
+    redis.call('HSET',job,'cancel',1)
+elseif state == 'scheduled' or state == 'queued' or state == 'retry_wait' then
+    terminal(ARGV[1], 'cancelled', 'cancelled', ARGV[2])
+else
+    return 0
+end
+return 1
+"""
+)
+
+PROGRESS = (
+    COMMON
+    + """
+if not owns() or field('cancel') then return 0 end
+local revision = tonumber(field('revision') or '0') + 1
+redis.call('XADD', events, 'MAXLEN', 100, revision .. '-0', 'data', ARGV[7])
+redis.call('HSET', job, 'revision', revision, 'progress', ARGV[7])
+return revision
 """
 )
 

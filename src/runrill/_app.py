@@ -3,13 +3,15 @@ from __future__ import annotations
 import asyncio
 import inspect
 import re
-from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass, field
 from hashlib import sha256
 from types import TracebackType
 from typing import Any, Generic, ParamSpec, Self, TypeVar
 
-from redis.exceptions import ResponseError
+from redis.exceptions import ClusterDownError, RedisClusterException, ResponseError, TryAgainError
+from redis.exceptions import ConnectionError as RedisConnectionError
+from redis.exceptions import TimeoutError as RedisTimeoutError
 
 from . import _scripts
 from ._connection import Connection
@@ -18,8 +20,11 @@ from ._model import (
     EnqueueOptions,
     IdempotencyConflict,
     InvalidPayload,
+    JobCancelled,
     JobFailed,
     JobNotFound,
+    LeaseLost,
+    Progress,
     QueueFull,
     Route,
     Status,
@@ -27,6 +32,14 @@ from ._model import (
     encode,
     identifier,
     positive,
+)
+
+_TRANSIENT = (
+    RedisConnectionError,
+    RedisTimeoutError,
+    ClusterDownError,
+    TryAgainError,
+    RedisClusterException,
 )
 
 P = ParamSpec("P")
@@ -38,7 +51,34 @@ class TaskContext:
     job_id: str
     attempt: int
     fence: int
-    token: str
+    token: str = field(repr=False)
+    _app: Runrill = field(repr=False)
+    _proof: tuple[Any, ...] = field(repr=False)
+    _signal: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
+
+    @property
+    def cancelled(self) -> bool:
+        return self._signal.is_set()
+
+    async def update_progress(self, percent: float, message: str = "", *, stage: str = "") -> int:
+        if type(percent) not in (int, float) or not 0 <= percent <= 100:
+            raise ValueError("进度应在 0 到 100 之间")
+        if (
+            type(stage) is not str
+            or len(stage) > 64
+            or type(message) is not str
+            or len(message) > 256
+        ):
+            raise ValueError("无效阶段或消息")
+        data = encode(
+            {"percent": percent, "stage": stage, "message": message, "attempt": self.attempt}
+        )
+        db = await self._app._db()
+        keys = self._app._keys(self.job_id)
+        rev = await db.eval(_scripts.PROGRESS, len(keys), *keys, *self._proof, data)
+        if not rev:
+            raise LeaseLost("任务已取消或租约失效")
+        return int(rev)
 
 
 @dataclass(frozen=True)
@@ -69,15 +109,61 @@ class Job(Generic[R]):
         (parent,) = await self._read("parent")
         return parent.decode() if parent else None
 
+    async def cancel(self) -> bool:
+        keys = await self.app._transition_keys(self.id)
+        db = await self.app._db()
+        reply = await db.eval(_scripts.CANCEL, len(keys), *keys, self.id, self.app._ttl)
+        if reply == -2:
+            raise ConfigurationError("任务版本不兼容")
+        if reply == -1:
+            raise JobNotFound(self.id)
+        return bool(reply)
+
+    async def progress(self) -> Progress | None:
+        rev, raw = await self._read("revision", "progress")
+        return Progress(int(rev or b"0"), **decode(raw)) if raw else None
+
+    async def watch(self, after: int = 0) -> AsyncIterator[Progress]:
+        """顺序订阅，游标落后于保留窗口时返回最新快照。"""
+        if type(after) is not int or after < 0:
+            raise ValueError("游标需要非负整数")
+        db = await self.app._db()
+        stream = self.app._keys(self.id)[7]
+        while True:
+            try:
+                status, revision, raw = await self._read("status", "revision", "progress")
+                latest = int(revision or b"0")
+                if latest > after:
+                    rows = await db.xrange(stream, min=f"({after}-0", max=f"{latest}-0", count=100)
+                    if not rows or int(rows[0][0].split(b"-")[0]) != after + 1:
+                        after = latest
+                        if raw:
+                            yield Progress(after, **decode(raw))
+                    else:
+                        for mid, data in rows:
+                            after = int(mid.split(b"-")[0])
+                            yield Progress(after, **decode(data[b"data"]))
+                if status in (b"succeeded", b"failed", b"cancelled"):
+                    return
+                await asyncio.sleep(0.1)
+            except _TRANSIENT:
+                await asyncio.sleep(0.25)
+
     async def result(self, timeout: float | None = None) -> R:  # noqa: ASYNC109
         """等待结果，等待超时不会影响任务本身。"""
         async with asyncio.timeout(timeout):
             pause = 0.01
             while True:
-                status, data = await self._read("status", "result")
+                try:
+                    status, data = await self._read("status", "result")
+                except _TRANSIENT:
+                    await asyncio.sleep(0.25)
+                    continue
                 if status == b"succeeded":
                     result: R = decode(data or b"")
                     return result
+                if status == b"cancelled":
+                    raise JobCancelled(self.id)
                 if status == b"failed":
                     raise JobFailed((data or b"failed").decode())
                 await asyncio.sleep(pause)
@@ -86,7 +172,14 @@ class Job(Generic[R]):
 
 class Task(Generic[P, R]):
     def __init__(
-        self, app: Runrill, fn: Callable[P, Awaitable[R]], name: str, context: bool | None
+        self,
+        app: Runrill,
+        fn: Callable[P, Awaitable[R]],
+        name: str,
+        context: bool | None,
+        timeout: float | None,
+        max_retries: int,
+        retry_delay: float,
     ) -> None:
         if not inspect.iscoroutinefunction(fn):
             raise TypeError("任务必须为 async 函数")
@@ -108,6 +201,11 @@ class Task(Generic[P, R]):
         ):
             raise TypeError("上下文须为首个位置参数")
         self.context = context
+        self.timeout = None if timeout is None else positive(timeout)
+        if type(max_retries) is not int or not 0 <= max_retries <= 50:
+            raise ValueError("max_retries 必须为 0–50")
+        self.max_retries = max_retries
+        self.retry_ms = max(1, round(positive(retry_delay) * 1000))
 
     def _bind(self, args: Sequence[Any], kwargs: Mapping[str, Any]) -> None:
         self.signature.bind(*([None] if self.context else []), *args, **kwargs)
@@ -154,10 +252,24 @@ class Runrill:
         self._client: Any = None
 
     def task(
-        self, *, name: str | None = None, context: bool | None = None
+        self,
+        *,
+        name: str | None = None,
+        context: bool | None = None,
+        timeout: float | None = None,
+        max_retries: int = 0,
+        retry_delay: float = 1,
     ) -> Callable[[Callable[P, Awaitable[R]]], Task[P, R]]:
         def register(fn: Callable[P, Awaitable[R]]) -> Task[P, R]:
-            task = Task(self, fn, fn.__name__ if name is None else name, context)
+            task = Task(
+                self,
+                fn,
+                fn.__name__ if name is None else name,
+                context,
+                timeout,
+                max_retries,
+                retry_delay,
+            )
             if task.name in self._tasks:
                 raise ConfigurationError("重复任务名")
             self._tasks[task.name] = task
@@ -170,7 +282,7 @@ class Runrill:
             if self._client is None:
                 try:
                     db = await self._connection.connect()
-                    config = f"2:{self.route.partitions}:{self._ttl}:{self.max_pending}"
+                    config = f"3:{self.route.partitions}:{self._ttl}:{self.max_pending}"
                     if not await db.eval(_scripts.INIT, 1, self.route.prefix(0) + "config", config):
                         raise ConfigurationError("分区数或版本不一致")
                     for p in range(self.route.partitions):
@@ -281,6 +393,7 @@ class Runrill:
     async def _enqueue(self, body: Any, options: EnqueueOptions, parent: str) -> Job[Any]:
         self._resolve(body)
         payload = encode(body)
+        timing = options.timing()
         key = options.idempotency_key
         digest = "-"
         fingerprint = ""
@@ -288,7 +401,7 @@ class Runrill:
             if type(key) is not str or not 1 <= len(key.encode()) <= 256:
                 raise ValueError("幂等键必须为 1–256 字节")
             digest = sha256(key.encode()).hexdigest()
-            fingerprint = sha256((payload + "|" + parent).encode()).hexdigest()
+            fingerprint = sha256((payload + "|" + parent + "|" + str(timing)).encode()).hexdigest()
         job_id = self.route.new_id(key)
         keys = self._keys(job_id, digest)
         db = await self._db()
@@ -301,6 +414,7 @@ class Runrill:
             fingerprint,
             self.max_pending,
             parent,
+            *timing,
         )
         if actual == b"conflict":
             raise IdempotencyConflict("幂等键已被其他请求占用")

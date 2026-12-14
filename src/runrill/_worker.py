@@ -49,16 +49,21 @@ class Worker:
         self._stop.set()
 
     async def _heartbeat(
-        self, keys: list[str], proof: tuple[Any, ...], handler: asyncio.Task[Any]
+        self, keys: list[str], proof: tuple[Any, ...], handler: asyncio.Task[Any], ctx: TaskContext
     ) -> None:
         db = await self.app._db()
         while not handler.done():
-            await asyncio.sleep(self._lease / 3000)
+            await asyncio.sleep(min(0.5, self._lease / 3000))
             try:
                 valid = await db.eval(_scripts.HEARTBEAT, len(keys), *keys, *proof, self._lease)
             except REDIS_ERRORS:
                 logger.warning("续租失败，等待重新确认")
                 continue
+            if valid == 2:
+                ctx._signal.set()
+                await asyncio.sleep(min(0.1, self._lease / 4000))
+                handler.cancel()
+                return
             if not valid:
                 handler.cancel()
                 return
@@ -82,15 +87,26 @@ class Worker:
             return
         version, raw, fence, attempt = claim
         proof = (*request, fence)
-        ctx = TaskContext(job_id, attempt, fence, token)
+        ctx = TaskContext(job_id, attempt, fence, token, self.app, proof)
+        retries, retry_ms = 0, 0
         try:
             if version != b"1" or not raw:
                 raise InvalidPayload("版本不兼容")
-            handler = asyncio.create_task(self._invoke(decode(raw), ctx))
-            pulse = asyncio.create_task(self._heartbeat(keys, proof, handler))
+            body = decode(raw)
+            task = self.app._resolve(body)
+            retries, retry_ms = task.max_retries, task.retry_ms
+            handler = asyncio.create_task(self._invoke(body, ctx))
+            pulse = asyncio.create_task(self._heartbeat(keys, proof, handler, ctx))
+            deadline = asyncio.timeout(task.timeout)
             try:
-                result = encode(await handler)
-                status = "succeeded"
+                async with deadline:
+                    result = encode(await handler)
+                if deadline.expired():
+                    status, result = "failed", "timeout"
+                else:
+                    status = "succeeded"
+            except TimeoutError:
+                status, result = "failed", "timeout" if deadline.expired() else "handler_error"
             except asyncio.CancelledError:
                 current = asyncio.current_task()
                 if current and current.cancelling():
@@ -103,7 +119,17 @@ class Worker:
             status, result = "failed", "invalid_payload"
         except Exception:  # noqa: BLE001 - 用户异常仅保留错误码
             status, result = "failed", "handler_error"
-        await db.eval(_scripts.FINISH, len(keys), *keys, *proof, status, result, self.app._ttl)
+        await db.eval(
+            _scripts.FINISH,
+            len(keys),
+            *keys,
+            *proof,
+            status,
+            result,
+            self.app._ttl,
+            retries,
+            retry_ms,
+        )
 
     async def _message(self, p: int, mid: bytes, fields: dict[bytes, bytes]) -> Message | None:
         try:
@@ -123,23 +149,29 @@ class Worker:
             await db.eval(_scripts.QUARANTINE, 2, prefix + "ready", prefix + "invalid", mid)
             return None
 
+    async def _due(self, p: int, suffix: str, script: str) -> None:
+        db = await self.app._db()
+        index = self.app.route.prefix(p) + suffix
+        for raw in await db.eval(_scripts.DUE, 1, index):
+            try:
+                job_id = raw.decode()
+                if self.app.route.parse(job_id) != p:
+                    raise ValueError
+            except ValueError:
+                await db.zrem(index, raw)
+                logger.warning("清理无效到期索引，分区 %d", p)
+                continue
+            keys = await self.app._transition_keys(job_id)
+            await db.eval(script, len(keys), *keys, job_id, self.app._ttl)
+
     async def _maintain(self) -> None:
         db = await self.app._db()
         for p in range(self.app.route.partitions):
             if self._stop.is_set():
                 return
             prefix = self.app.route.prefix(p)
-            for raw in await db.eval(_scripts.DUE, 1, prefix + "leases"):
-                try:
-                    job_id = raw.decode()
-                    if self.app.route.parse(job_id) != p:
-                        raise ValueError
-                except ValueError:
-                    await db.zrem(prefix + "leases", raw)
-                    logger.warning("清理无效租约索引，分区 %d", p)
-                    continue
-                keys = await self.app._transition_keys(job_id)
-                await db.eval(_scripts.RECOVER, len(keys), *keys, job_id, self.app._ttl)
+            await self._due(p, "leases", _scripts.RECOVER)
+            await self._due(p, "scheduled", _scripts.PROMOTE)
             await db.eval(_scripts.DEAD, 1, prefix + "dlq", 0, 0)
             try:
                 rows = await db.xautoclaim(
@@ -164,7 +196,7 @@ class Worker:
         db = await self.app._db()
         loop = asyncio.get_running_loop()
         if not self._pending and loop.time() >= self._scan_at:
-            self._scan_at = loop.time() + min(1.0, self._lease / 2000)
+            self._scan_at = loop.time() + min(0.2, self._lease / 2000)
             await self._maintain()
         if self._pending:
             return self._pending.popleft()
