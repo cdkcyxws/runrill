@@ -1,0 +1,28 @@
+name: tests
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      matrix:
+        python: ["3.11", "3.14"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.12"
+          python-version: ${{ matrix.python }}
+      - run: uv sync --locked
+      - run: uv run --locked ruff check . && uv run --locked ruff format --check . && uv run --locked mypy
+      - run: uv run --locked python tests/lab.py up --image redis:7.4.12-alpine
+      - run: uv run --locked pytest -q
+        env:
+          RUNRILL_LAB: "1"
+      - run: uv build --no-sources
+      - if: always()
+        run: uv run --locked python tests/lab.py down
