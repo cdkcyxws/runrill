@@ -1,10 +1,10 @@
 # Runrill
 
-[English](README.md) · [部署和运维](docs/operations.md) · [完整示例](examples/quickstart.py)
+[English](https://github.com/cdkcyxws/runrill/blob/main/README.md) · [部署和运维](https://github.com/cdkcyxws/runrill/blob/main/docs/operations.md) · [完整示例](https://github.com/cdkcyxws/runrill/blob/main/examples/quickstart.py)
 
 Runrill 是基于 Redis Streams 的原生 asyncio 任务队列。注册异步函数后，生产者可以投递 JSON 参数，其他进程凭任务编号订阅进度并获取结果。Worker 运行期间续租，进程退出后，其他 Worker 可以回收未完成的任务。
 
-**0.1.0rc1 是发行候选。** 建议使用专用测试实例验证。唯一直接运行依赖为 redis-py。
+**0.1.0rc2 是发行候选。** 建议使用专用测试实例验证。唯一直接运行依赖为 redis-py。
 
 ## 运行第一个任务
 
@@ -15,7 +15,7 @@ uv sync --locked
 uv run python examples/quickstart.py
 ```
 
-若已取得候选 wheel，在激活的虚拟环境中执行 `python -m pip install ./dist/runrill-0.1.0rc1-py3-none-any.whl`。
+若已取得候选 wheel，在激活的虚拟环境中执行 `python -m pip install ./dist/runrill-0.1.0rc2-py3-none-any.whl`。
 
 ```python
 import asyncio
@@ -52,7 +52,7 @@ asyncio.run(main())
 
 ## 把生产者和 Worker 拆成不同进程
 
-[examples/jobs.py](examples/jobs.py) 提供了应用和调度器。在一个终端启动 Worker，在另一个终端运行生产者。按需在第三个终端启动定时调度器。将 `EXAMPLES_DIR` 替换为 examples 目录的绝对路径，各进程使用相同的 Redis 配置。
+[examples/jobs.py](https://github.com/cdkcyxws/runrill/blob/main/examples/jobs.py) 提供了应用和调度器。在一个终端启动 Worker，在另一个终端运行生产者。按需在第三个终端启动定时调度器。将 `EXAMPLES_DIR` 替换为 examples 目录的绝对路径，各进程使用相同的 Redis 配置。
 
 ```text
 uv run runrill worker jobs:app --app-dir EXAMPLES_DIR --processes 2 --concurrency 8
@@ -83,6 +83,6 @@ cron 仅使用 UTC，避免本地夏令时歧义。五个字段依次为分、�
 
 在 Redis 数据保留的前提下，队列采用至少一次投递。进程中断可能使任务实际执行多次，租约可以阻止失效 Worker 覆盖队列状态。外部服务仍需使用业务幂等或条件写入。异步复制、键淘汰与持久化回滚可能造成已确认数据丢失，整个数据集丢失后需业务侧独立恢复。
 
-兼容性测试覆盖 CPython 3.11–3.15、redis-py 8.1.0/8.2.0、Redis 7.2.17/8.12.2 及单机、Sentinel、Cluster 三种拓扑。另实测 Redis 7.4.12。各组合覆盖的场景不同。权限、故障边界、数据保留、停机和死信重投见[部署和运维](docs/operations.md)。
+兼容性测试覆盖 CPython 3.11–3.15、redis-py 8.1.0/8.2.0、Redis 7.2.17/8.12.2 及单机、Sentinel、Cluster 三种拓扑。另实测 Redis 7.4.12。各组合覆盖的场景不同。权限、故障边界、数据保留、停机和死信重投见[部署和运维](https://github.com/cdkcyxws/runrill/blob/main/docs/operations.md)。
 
-采用 [Apache-2.0](LICENSE) 许可证。
+采用 [Apache-2.0](https://github.com/cdkcyxws/runrill/blob/main/LICENSE) 许可证。

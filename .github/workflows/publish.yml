@@ -43,7 +43,7 @@ jobs:
           python-version: "3.14"
           enable-cache: false
       - run: uv build --no-sources
-      - run: uv run --no-project --python 3.14 python tests/package_check.py
+      - run: uv run --locked --only-group readme --python 3.14 python tests/package_check.py
       - name: 核对版本、文件清单和正式发布前的 TestPyPI 摘要
         shell: uv run --no-project --python 3.14 python {0}
         env:

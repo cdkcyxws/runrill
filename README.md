@@ -1,10 +1,10 @@
 # Runrill
 
-[简体中文](README.zh-CN.md) · [Operations](docs/operations.en.md) · [Examples](examples/quickstart.py)
+[简体中文](https://github.com/cdkcyxws/runrill/blob/main/README.zh-CN.md) · [Operations](https://github.com/cdkcyxws/runrill/blob/main/docs/operations.en.md) · [Examples](https://github.com/cdkcyxws/runrill/blob/main/examples/quickstart.py)
 
 Runrill is a native asyncio task queue built on Redis Streams. Register an async function, enqueue JSON input, and follow a job from another process using its ID. Workers keep a lease while the function runs. A new worker can recover unfinished jobs after a crash.
 
-**0.1.0rc1 is a release candidate.** Use a dedicated test Redis instance for evaluation. The only direct runtime dependency is redis-py.
+**0.1.0rc2 is a release candidate.** Use a dedicated test Redis instance for evaluation. The only direct runtime dependency is redis-py.
 
 ## Run a job
 
@@ -15,7 +15,7 @@ uv sync --locked
 uv run python examples/quickstart.py
 ```
 
-To install the candidate into an active virtual environment from a local wheel, use `python -m pip install ./dist/runrill-0.1.0rc1-py3-none-any.whl`.
+To install the candidate into an active virtual environment from a local wheel, use `python -m pip install ./dist/runrill-0.1.0rc2-py3-none-any.whl`.
 
 ```python
 import asyncio
@@ -52,7 +52,7 @@ The two progress updates are followed by `42`. The first parameter is injected w
 
 ## Separate the producer and workers
 
-[examples/jobs.py](examples/jobs.py) exports an application and a scheduler. From the project directory, start the worker in one terminal. Run the producer in another terminal with the same Redis settings. The scheduler is optional. Pass the absolute path of the examples directory in place of `EXAMPLES_DIR`.
+[examples/jobs.py](https://github.com/cdkcyxws/runrill/blob/main/examples/jobs.py) exports an application and a scheduler. From the project directory, start the worker in one terminal. Run the producer in another terminal with the same Redis settings. The scheduler is optional. Pass the absolute path of the examples directory in place of `EXAMPLES_DIR`.
 
 ```text
 uv run runrill worker jobs:app --app-dir EXAMPLES_DIR --processes 2 --concurrency 8
@@ -83,6 +83,6 @@ Cron uses UTC only. Its five fields are minute, hour, day of month, month and we
 
 Runrill uses at-least-once delivery within the retained Redis dataset. A crash may execute the same job twice. A lease fences stale writes to the queue. It cannot protect an external service from duplicate effects. Use business idempotency or conditional writes. Asynchronous replication, eviction and persistence rollback can lose acknowledged data. The library cannot recover a lost Redis dataset.
 
-The compatibility matrix exercised CPython 3.11–3.15, redis-py 8.1.0 and 8.2.0, and Redis 7.2.17 and 8.12.2 in standalone, Sentinel and Cluster modes. Redis 7.4.12 was also tested. Coverage varies by combination. For ACLs, failover boundaries, retention, graceful shutdown and dead-letter handling, see [Operations](docs/operations.en.md).
+The compatibility matrix exercised CPython 3.11–3.15, redis-py 8.1.0 and 8.2.0, and Redis 7.2.17 and 8.12.2 in standalone, Sentinel and Cluster modes. Redis 7.4.12 was also tested. Coverage varies by combination. For ACLs, failover boundaries, retention, graceful shutdown and dead-letter handling, see [Operations](https://github.com/cdkcyxws/runrill/blob/main/docs/operations.en.md).
 
-[Apache License 2.0](LICENSE)
+[Apache License 2.0](https://github.com/cdkcyxws/runrill/blob/main/LICENSE)
