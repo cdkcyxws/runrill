@@ -13,7 +13,7 @@ import time
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from importlib import import_module
-from multiprocessing.connection import Connection
+from multiprocessing.connection import Connection, wait
 from pathlib import Path
 from types import FrameType
 from typing import Any, NoReturn
@@ -137,14 +137,14 @@ def _signals() -> Iterator[Callable[[], bool]]:
 
 async def _serve(service: Worker | Scheduler, stop: Callable[[], bool], pipe: Connection) -> None:
     async with service.app:
-        if stop() or pipe.poll():
+        if stop() or wait([pipe], timeout=0):
             return
         role = "worker" if isinstance(service, Worker) else "scheduler"
         info = {"role": role, "pid": os.getpid()}
         await asyncio.to_thread(_output, {"event": "started", **info})
         running = asyncio.create_task(service.run())
         try:
-            while not stop() and not pipe.poll() and not running.done():
+            while not stop() and not wait([pipe], timeout=0) and not running.done():
                 await asyncio.wait({running}, timeout=0.05)
         finally:
             service.stop()
