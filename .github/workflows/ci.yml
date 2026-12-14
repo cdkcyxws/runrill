@@ -4,11 +4,28 @@ permissions:
   contents: read
 jobs:
   check:
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
       matrix:
-        python: ["3.11", "3.14"]
+        python: ["3.11", "3.12", "3.13", "3.14", "3.15"]
+        include:
+          - python: "3.11"
+            server: "7.2.17"
+            client: "8.1.0"
+          - python: "3.12"
+            server: "8.12.2"
+            client: "8.1.0"
+          - python: "3.13"
+            server: "7.4.12"
+            client: "8.2.0"
+          - python: "3.14"
+            server: "7.2.17"
+            client: "8.2.0"
+          - python: "3.15"
+            server: "8.12.2"
+            client: "8.2.0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -19,10 +36,14 @@ jobs:
           python-version: ${{ matrix.python }}
       - run: uv sync --locked
       - run: uv run --locked ruff check . && uv run --locked ruff format --check . && uv run --locked mypy
-      - run: uv run --locked python tests/lab.py up --image redis:7.4.12-alpine
-      - run: uv run --locked pytest -q
+      - run: uv build --no-sources
+      - run: uv run --locked python tests/lab.py up --image redis:${{ matrix.server }}-alpine
+      - run: >-
+          uv run --isolated --no-project --python ${{ matrix.python }}
+          --with dist/*.whl --with redis==${{ matrix.client }}
+          --with pytest==9.2.0 --with pytest-asyncio==1.5.0
+          python -I -m pytest -q
         env:
           RUNRILL_LAB: "1"
-      - run: uv build --no-sources
       - if: always()
         run: uv run --locked python tests/lab.py down
