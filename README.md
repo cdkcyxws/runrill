@@ -29,4 +29,6 @@ asyncio.run(main())
 
 开发使用 uv。运行 `uv sync --locked` 后用 `uv run python tests/lab.py up` 建立独立的本地 Docker 测试环境。设置环境变量 `RUNRILL_LAB=1`，执行 `uv run pytest`，结束后用 `uv run python tests/lab.py down` 销毁测试容器及数据。不要接入生产数据。
 
+参阅[部署和运维](docs/operations.md)，了解多进程命令、停止信号、队列权限以及故障恢复边界。
+
 采用 [Apache-2.0](LICENSE) 许可证。

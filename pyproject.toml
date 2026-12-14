@@ -8,6 +8,9 @@ dependencies = ["redis>=8.1,<9"]
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 
+[project.scripts]
+runrill = "runrill._cli:main"
+
 [project.urls]
 Repository = "https://github.com/cdkcyxws/runrill"
 
@@ -38,4 +41,4 @@ extend-select = ["I", "UP", "B", "ASYNC"]
 [tool.mypy]
 strict = true
 python_version = "3.11"
-files = ["src"]
+files = ["src", "tests/typing"]

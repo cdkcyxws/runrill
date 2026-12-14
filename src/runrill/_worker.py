@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections import deque
+from contextlib import suppress
 from typing import Any
 from uuid import uuid4
 
@@ -42,8 +43,16 @@ class Worker:
         self._owner = uuid4().hex
         self._index = 0
         self._scan_at = 0.0
+        self._warn_at = 0.0
+        self._abandon = False
         self._cursors: dict[int, bytes] = {}
         self._pending: deque[Message] = deque()
+
+    def _warn(self, message: str) -> None:
+        now = asyncio.get_running_loop().time()
+        if now >= self._warn_at:
+            logger.warning("%s，队列 %s", message, self.app.route.queue)
+            self._warn_at = now + 5
 
     def stop(self) -> None:
         self._stop.set()
@@ -52,12 +61,12 @@ class Worker:
         self, keys: list[str], proof: tuple[Any, ...], handler: asyncio.Task[Any], ctx: TaskContext
     ) -> None:
         db = await self.app._db()
-        while not handler.done():
+        while not handler.done() and not self._abandon:
             await asyncio.sleep(min(0.5, self._lease / 3000))
             try:
                 valid = await db.eval(_scripts.HEARTBEAT, len(keys), *keys, *proof, self._lease)
             except REDIS_ERRORS:
-                logger.warning("续租失败，等待重新确认")
+                self._warn("续租失败，等待重新确认")
                 continue
             if valid == 2:
                 ctx._signal.set()
@@ -95,6 +104,7 @@ class Worker:
             body = decode(raw)
             task = self.app._resolve(body)
             retries, retry_ms = task.max_retries, task.retry_ms
+            logger.info("开始执行 %s，尝试 %d", job_id, attempt)
             handler = asyncio.create_task(self._invoke(body, ctx))
             pulse = asyncio.create_task(self._heartbeat(keys, proof, handler, ctx))
             deadline = asyncio.timeout(task.timeout)
@@ -119,7 +129,9 @@ class Worker:
             status, result = "failed", "invalid_payload"
         except Exception:  # noqa: BLE001 - 用户异常仅保留错误码
             status, result = "failed", "handler_error"
-        await db.eval(
+        if self._abandon:
+            return
+        committed = await db.eval(
             _scripts.FINISH,
             len(keys),
             *keys,
@@ -130,6 +142,11 @@ class Worker:
             retries,
             retry_ms,
         )
+
+        if not committed:
+            self._warn("未持有有效租约，放弃提交")
+        else:
+            logger.info("已提交任务执行记录 %s，尝试 %d", job_id, attempt)
 
     async def _message(self, p: int, mid: bytes, fields: dict[bytes, bytes]) -> Message | None:
         try:
@@ -210,6 +227,18 @@ class Worker:
                 return await self._message(p, mid, fields)
         return None
 
+    async def _pause(self, seconds: float) -> None:
+        with suppress(TimeoutError):
+            await asyncio.wait_for(self._stop.wait(), seconds)
+
+    async def _retire(self) -> None:
+        db = await self.app._db()
+        with suppress(*REDIS_ERRORS, TimeoutError):
+            async with asyncio.timeout(1):
+                for p in range(self.app.route.partitions):
+                    stream = self.app.route.prefix(p) + "ready"
+                    await db.eval(_scripts.RETIRE, 1, stream, self._owner)
+
     async def run(self) -> None:
         await self.app.start()
         active: set[asyncio.Task[None]] = set()
@@ -221,20 +250,24 @@ class Worker:
                         completed.result()
                     if len(active) >= self.concurrency:
                         await asyncio.wait(
-                            active, timeout=self.poll_interval, return_when=asyncio.FIRST_COMPLETED
+                            active,
+                            timeout=min(0.1, self.poll_interval),
+                            return_when=asyncio.FIRST_COMPLETED,
                         )
                         continue
                     item = await self._next()
                     if item is None:
-                        await asyncio.sleep(self.poll_interval)
+                        await self._pause(self.poll_interval)
                     elif not self._stop.is_set():
                         active.add(asyncio.create_task(self._execute(*item)))
                 except REDIS_ERRORS:
-                    logger.warning("Redis 操作失败，将重新检查队列")
-                    await asyncio.sleep(max(self.poll_interval, 0.1))
+                    self._warn("Redis 操作失败，将重新检查队列")
+                    await self._pause(max(self.poll_interval, 0.1))
         finally:
             if active:
                 _, pending = await asyncio.wait(active, timeout=self.shutdown_timeout)
+                self._abandon = bool(pending)
                 for t in pending:
                     t.cancel()
                 await asyncio.gather(*active, return_exceptions=True)
+            await self._retire()

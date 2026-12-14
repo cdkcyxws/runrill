@@ -7,7 +7,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequenc
 from dataclasses import dataclass, field
 from hashlib import sha256
 from types import TracebackType
-from typing import Any, Generic, ParamSpec, Self, TypeVar
+from typing import Any, Concatenate, Generic, ParamSpec, Self, TypeVar, overload
 
 from redis.exceptions import ClusterDownError, RedisClusterException, ResponseError, TryAgainError
 from redis.exceptions import ConnectionError as RedisConnectionError
@@ -210,8 +210,23 @@ class Task(Generic[P, R]):
     def _bind(self, args: Sequence[Any], kwargs: Mapping[str, Any]) -> None:
         self.signature.bind(*([None] if self.context else []), *args, **kwargs)
 
-    async def enqueue(self, *args: P.args, **kwargs: P.kwargs) -> Job[R]:
+    async def enqueue(self, /, *args: P.args, **kwargs: P.kwargs) -> Job[R]:
         return await self.app.enqueue(self.name, args, kwargs)
+
+
+class _Register:
+    def __init__(self, register: Callable[[Callable[..., Awaitable[Any]]], Task[..., Any]]) -> None:
+        self.register = register
+
+    @overload
+    def __call__(
+        self, fn: Callable[Concatenate[TaskContext, P], Awaitable[R]], /
+    ) -> Task[P, R]: ...
+    @overload
+    def __call__(self, fn: Callable[P, Awaitable[R]], /) -> Task[P, R]: ...
+
+    def __call__(self, fn: Callable[..., Awaitable[Any]], /) -> Task[..., Any]:
+        return self.register(fn)
 
 
 class Runrill:
@@ -259,7 +274,7 @@ class Runrill:
         timeout: float | None = None,
         max_retries: int = 0,
         retry_delay: float = 1,
-    ) -> Callable[[Callable[P, Awaitable[R]]], Task[P, R]]:
+    ) -> _Register:
         def register(fn: Callable[P, Awaitable[R]]) -> Task[P, R]:
             task = Task(
                 self,
@@ -275,7 +290,7 @@ class Runrill:
             self._tasks[task.name] = task
             return task
 
-        return register
+        return _Register(register)
 
     async def start(self) -> Self:
         async with self._lock:
