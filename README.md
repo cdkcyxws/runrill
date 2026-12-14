@@ -1,24 +1,45 @@
 # Runrill
 
-基于 Redis Streams 的 Python 原生异步任务队列。当前为开发版。
+[简体中文](README.zh-CN.md) · [Operations](docs/operations.en.md) · [Examples](examples/quickstart.py)
+
+Runrill is a native asyncio task queue built on Redis Streams. Register an async function, enqueue JSON input, and follow a job from another process using its ID. Workers keep a lease while the function runs. A new worker can recover unfinished jobs after a crash.
+
+**0.1.0rc1 is a release candidate.** Use a dedicated test Redis instance for evaluation. The only direct runtime dependency is redis-py.
+
+## Run a job
+
+From a source checkout with uv and Redis on `127.0.0.1:6379`, run the following commands. The example also accepts a standalone URL in `RUNRILL_REDIS_URL`.
+
+```text
+uv sync --locked
+uv run python examples/quickstart.py
+```
+
+To install the candidate into an active virtual environment from a local wheel, use `python -m pip install ./dist/runrill-0.1.0rc1-py3-none-any.whl`.
 
 ```python
 import asyncio
-from runrill import Runrill, Worker
+
+from runrill import Runrill, TaskContext, Worker
 
 
-async def main():
-    async with Runrill("redis://127.0.0.1:6379/0") as app:
+async def main() -> None:
+    async with Runrill("redis://127.0.0.1:6379/0", namespace="demo") as app:
 
-        @app.task()
-        async def double(n: int) -> int:
-            return n * 2
+        @app.task(timeout=30, max_retries=2)
+        async def total(ctx: TaskContext, numbers: list[int]) -> int:
+            await ctx.update_progress(25, stage="read")
+            value = sum(numbers)
+            await ctx.update_progress(100, stage="done")
+            return value
 
-        worker = Worker(app)
+        worker = Worker(app, concurrency=4)
         runner = asyncio.create_task(worker.run())
         try:
-            job = await double.enqueue(21)
-            print(await job.result(timeout=5))
+            job = await total.enqueue([10, 20, 12])
+            async for update in job.watch():
+                print(update.revision, update.percent, update.stage)
+            print(await job.result(timeout=10))
         finally:
             worker.stop()
             await runner
@@ -27,8 +48,41 @@ async def main():
 asyncio.run(main())
 ```
 
-开发使用 uv。运行 `uv sync --locked` 后用 `uv run python tests/lab.py up` 建立独立的本地 Docker 测试环境。设置环境变量 `RUNRILL_LAB=1`，执行 `uv run pytest`，结束后用 `uv run python tests/lab.py down` 销毁测试容器及数据。不要接入生产数据。
+The two progress updates are followed by `42`. The first parameter is injected when it is annotated as `TaskContext`. Functions without context work too. Keep CPU-intensive work off the event loop so other tasks and lease renewals can run.
 
-参阅[部署和运维](docs/operations.md)，了解多进程命令、停止信号、队列权限以及故障恢复边界。
+## Separate the producer and workers
 
-采用 [Apache-2.0](LICENSE) 许可证。
+[examples/jobs.py](examples/jobs.py) exports an application and a scheduler. From the project directory, start the worker in one terminal. Run the producer in another terminal with the same Redis settings. The scheduler is optional. Pass the absolute path of the examples directory in place of `EXAMPLES_DIR`.
+
+```text
+uv run runrill worker jobs:app --app-dir EXAMPLES_DIR --processes 2 --concurrency 8
+uv run python examples/jobs.py
+uv run runrill scheduler jobs:scheduler --app-dir EXAMPLES_DIR
+```
+
+Use only trusted modules. Each process imports the module locally. Redis messages can select registered task names only.
+
+## Submission and results
+
+- `await app.enqueue("total", args=[[10, 20, 12]], options=EnqueueOptions(idempotency_key="batch-42", delay=5))` keeps delivery controls separate from business arguments. Import `EnqueueOptions` from `runrill`. Choose either a delay in seconds or a timezone-aware `run_at`. The Redis server clock determines eligibility.
+- An idempotency key is scoped to the queue. Reusing it with the same input and timing returns the original job during retention. Changed input or timing raises `IdempotencyConflict`. A key can be reused after expiry. Use a durable business identifier when side effects matter.
+- `app.get_job(job_id)` restores a handle. Await `status()`, `history()`, `progress()` or `result(timeout=...)`. A wait timeout leaves the job running. Task execution timeouts are set on the decorator. Setting `max_retries=2` allows two extra attempts on handler failure or timeout. The retry delay doubles up to 86400 seconds.
+- A queued or scheduled job can be cancelled immediately. Running jobs receive a persistent cancellation request. Use `await job.cancel()` and check `ctx.cancelled` inside cooperative tasks. Cancellation cannot undo side effects. A cancelled job raises `JobCancelled` on result retrieval. Failures raise `JobFailed`. Expired or unknown IDs raise `JobNotFound`.
+- Use `job.watch(after=revision)` to resume. Progress ranges from 0 to 100. Stage and message are limited to 64 and 256 characters. The latest 100 progress events and 100 completed attempts are retained per job. A cursor older than the event window falls back to the latest snapshot.
+- Inputs and results must be JSON values with finite numbers and string object keys. The request envelope and result each have a 256 KiB limit. Do not put secrets in payloads or progress messages.
+
+## Periodic jobs
+
+Register tasks before adding a schedule. A scheduler runs in addition to a worker. For example, `scheduler = Scheduler(app)` followed by `scheduler.add("hourly", "total", args=[[10, 20, 12]], cron="0 * * * *")` schedules execution at the top of every UTC hour. Use `interval=60` for fixed intervals in seconds. Start with `await scheduler.run()` and stop with `scheduler.stop()`.
+
+Use identical definitions across instances. A stable schedule ID binds the task, input and timing. Change the ID when changing the definition. The first run is the next occurrence. Missed occurrences coalesce into one. The default `overlap="skip"` skips an occurrence while the preceding job is active. Choose `"allow"` for overlap.
+
+Cron uses UTC only. Its five fields are minute, hour, day of month, month and weekday (Sunday is 0). Each accepts `*`, a single integer or `*/n` starting from the field minimum. Leave at least one of day of month and weekday unrestricted. There are no local daylight-saving transitions, ranges, lists or named weekdays.
+
+## Delivery and compatibility
+
+Runrill uses at-least-once delivery within the retained Redis dataset. A crash may execute the same job twice. A lease fences stale writes to the queue. It cannot protect an external service from duplicate effects. Use business idempotency or conditional writes. Asynchronous replication, eviction and persistence rollback can lose acknowledged data. The library cannot recover a lost Redis dataset.
+
+The compatibility matrix exercised CPython 3.11–3.15, redis-py 8.1.0 and 8.2.0, and Redis 7.2.17 and 8.12.2 in standalone, Sentinel and Cluster modes. Redis 7.4.12 was also tested. Coverage varies by combination. For ACLs, failover boundaries, retention, graceful shutdown and dead-letter handling, see [Operations](docs/operations.en.md).
+
+[Apache License 2.0](LICENSE)

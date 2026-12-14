@@ -8,10 +8,12 @@ uv run ruff check .
 uv run ruff format --check .
 uv run mypy
 uv build --no-sources
+uv run python tests/package_check.py
 uv run python tests/lab.py up --image redis:7.2.17-alpine
 $env:RUNRILL_LAB = '1'
 uv run pytest -q
 uv run python tests/matrix.py
+uv run python tests/release_smoke.py
 uv run python tests/load.py --count 256
 uv run python tests/disruption.py
 uv run python tests/failover.py all

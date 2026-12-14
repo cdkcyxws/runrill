@@ -37,6 +37,7 @@ jobs:
       - run: uv sync --locked
       - run: uv run --locked ruff check . && uv run --locked ruff format --check . && uv run --locked mypy
       - run: uv build --no-sources
+      - run: uv run --locked python tests/package_check.py
       - run: uv run --locked python tests/lab.py up --image redis:${{ matrix.server }}-alpine
       - run: >-
           uv run --isolated --no-project --python ${{ matrix.python }}
@@ -45,5 +46,7 @@ jobs:
           python -I -m pytest -q
         env:
           RUNRILL_LAB: "1"
+      - if: matrix.python == '3.14'
+        run: uv run --locked python tests/release_smoke.py
       - if: always()
         run: uv run --locked python tests/lab.py down
