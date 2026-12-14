@@ -36,6 +36,7 @@ jobs:
           python-version: ${{ matrix.python }}
       - run: uv sync --locked
       - run: uv run --locked ruff check . && uv run --locked ruff format --check . && uv run --locked mypy
+      - run: uv run --locked python tests/readme_cases.py
       - run: uv build --no-sources
       - run: uv run --locked python tests/package_check.py
       - run: uv run --locked python tests/lab.py up --image redis:${{ matrix.server }}-alpine

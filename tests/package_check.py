@@ -1,4 +1,4 @@
-"""检查 uv build 生成的发行工件。仅使用标准库，在源码目录运行 python tests/package_check.py [dist]。"""
+"""检查 uv build 生成的发行工件。在源码目录运行 uv run --locked python tests/package_check.py [dist]。"""
 
 import argparse
 import base64
@@ -12,8 +12,11 @@ import tomllib
 import zipfile
 from collections import Counter
 from hashlib import sha256
+from html.parser import HTMLParser
 from pathlib import Path, PurePosixPath
 from typing import Any
+
+from markdown_it import MarkdownIt
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCES = {
@@ -49,6 +52,38 @@ def require(valid: bool, message: str) -> None:
 def normalized(data: bytes) -> bytes:
     # Windows 工作区和 Git 源码归档可能使用不同换行，RECORD 始终核验原始字节。
     return data.replace(b"\r\n", b"\n")
+
+
+class ReadmeLinks(HTMLParser):
+    """提取渲染后的链接，包含引用式链接和 HTML，排除代码块中的示例。"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.urls: set[str] = set()
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        for key, value in attrs:
+            if key in {"href", "src"}:
+                self.urls.add(value or "")
+
+
+def check_readme(name: str, data: bytes) -> None:
+    parser = ReadmeLinks()
+    parser.feed(MarkdownIt("commonmark").render(data.decode("utf-8")))
+    parser.close()
+
+    # 使用归档文件清单进行区分大小写的检查，不依赖本机文件系统或外网。
+    prefix = "https://github.com/cdkcyxws/runrill/blob/main/"
+    invalid = parser.urls - {prefix + path for path in DOCUMENTS}
+    require(not invalid, f"{name} 含非 GitHub 绝对链接或无效文件路径：{sorted(invalid)}")
+
+    required = {"LICENSE", "examples/quickstart.py", "examples/jobs.py"}
+    if name == "README.md":
+        required.update({"README.zh-CN.md", "docs/operations.en.md"})
+    else:
+        required.update({"README.md", "docs/operations.md"})
+    missing = {prefix + path for path in required} - parser.urls
+    require(not missing, f"{name} 缺少链接：{sorted(missing)}")
 
 
 def read_archive(path: Path, expected: set[str]) -> dict[str, bytes]:
@@ -119,6 +154,7 @@ def check_metadata(data: bytes, project: dict[str, Any]) -> None:
     ]
     require(Counter(headers.decode("utf-8").splitlines()) == Counter(expected), "包元数据不匹配")
     require(body == normalized((ROOT / "README.md").read_bytes()), "包描述与 README 不一致")
+    check_readme("README.md", body)
 
 
 def check(directory: Path) -> None:
@@ -188,6 +224,8 @@ def check(directory: Path) -> None:
         require(data == normalized((ROOT / name).read_bytes()), f"源码内容不匹配 {name}")
         if name.startswith("src/"):
             require(data == normalized(wheel[name[4:]]), f"wheel 内容不匹配 {name}")
+    check_readme("README.zh-CN.md", sdist[f"{base}/README.zh-CN.md"])
+    print("中英文 README 链接检查通过，wheel 和 sdist 项目描述一致")
     license_data = normalized(wheel[f"{info}/licenses/LICENSE"])
     require(
         license_data == normalized(sdist[f"{base}/LICENSE"])
