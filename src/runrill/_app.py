@@ -4,6 +4,7 @@ import asyncio
 import inspect
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
+from hashlib import sha256
 from types import TracebackType
 from typing import Any, Generic, ParamSpec, Self, TypeVar
 
@@ -13,9 +14,12 @@ from . import _scripts
 from ._connection import Connection
 from ._model import (
     ConfigurationError,
+    EnqueueOptions,
+    IdempotencyConflict,
     InvalidPayload,
     JobFailed,
     JobNotFound,
+    QueueFull,
     Route,
     Status,
     decode,
@@ -32,6 +36,8 @@ R = TypeVar("R")
 class TaskContext:
     job_id: str
     attempt: int
+    fence: int
+    token: str
 
 
 @dataclass(frozen=True)
@@ -51,6 +57,16 @@ class Job(Generic[R]):
     async def status(self) -> Status:
         (value,) = await self._read("status")
         return Status((value or b"").decode())
+
+    async def history(self) -> list[dict[str, Any]]:
+        """最近 100 次已结束的执行，按时间先后排列。"""
+        await self.status()
+        db = await self.app._db()
+        return [decode(item) for item in await db.lrange(self.app._keys(self.id)[5], 0, -1)]
+
+    async def parent_id(self) -> str | None:
+        (parent,) = await self._read("parent")
+        return parent.decode() if parent else None
 
     async def result(self, timeout: float | None = None) -> R:  # noqa: ASYNC109
         """等待结果，等待超时不会影响任务本身。"""
@@ -110,6 +126,7 @@ class Runrill:
         queue: str = "default",
         partitions: int = 4,
         retention: float = 86400,
+        max_pending: int = 100000,
         cluster: bool = False,
         sentinels: Sequence[tuple[str, int]] | None = None,
         service_name: str | None = None,
@@ -119,6 +136,9 @@ class Runrill:
     ) -> None:
         self.route = Route(namespace, queue, partitions)
         self._ttl = max(1, round(positive(retention) * 1000))
+        if type(max_pending) is not int or not 1 <= max_pending <= 10**9:
+            raise ConfigurationError("分区积压上限超出范围")
+        self.max_pending = max_pending
         self._connection = Connection(
             url,
             cluster=cluster,
@@ -149,7 +169,7 @@ class Runrill:
             if self._client is None:
                 try:
                     db = await self._connection.connect()
-                    config = f"1:{self.route.partitions}"
+                    config = f"2:{self.route.partitions}:{self._ttl}:{self.max_pending}"
                     if not await db.eval(_scripts.INIT, 1, self.route.prefix(0) + "config", config):
                         raise ConfigurationError("分区数或版本不一致")
                     for p in range(self.route.partitions):
@@ -185,9 +205,49 @@ class Runrill:
             await self.start()
         return self._client
 
-    def _keys(self, job_id: str) -> list[str]:
+    def _keys(self, job_id: str, digest: str = "-") -> list[str]:
         prefix = self.route.prefix(self.route.parse(job_id))
-        return [prefix + "ready", prefix + "job:" + job_id]
+        return [
+            prefix + suffix
+            for suffix in (
+                "ready",
+                "job:" + job_id,
+                "leases",
+                "scheduled",
+                "dlq",
+                "history:" + job_id,
+                "idem:" + digest,
+                "events:" + job_id,
+            )
+        ]
+
+    async def _transition_keys(self, job_id: str) -> list[str]:
+        db = await self._db()
+        keys = self._keys(job_id)
+        key = await db.hget(keys[1], "idem")
+        if key:
+            if not key.startswith(keys[6][:-1].encode()) or len(key) != len(keys[6]) + 63:
+                raise InvalidPayload("幂等索引不属于当前分区")
+            keys[6] = key.decode()
+        return keys
+
+    async def dead_letters(
+        self, partition: int = 0, *, offset: int = 0, limit: int = 50
+    ) -> list[Job[Any]]:
+        if not (0 <= partition < self.route.partitions and 0 <= offset and 1 <= limit <= 100):
+            raise ValueError("分页或分区无效")
+        db = await self._db()
+        ids = await db.eval(_scripts.DEAD, 1, self.route.prefix(partition) + "dlq", offset, limit)
+        return [self.get_job(raw.decode()) for raw in ids]
+
+    async def redrive(self, job_id: str, *, idempotency_key: str) -> Job[Any]:
+        """受信任的调用方用新幂等键重投失败任务。"""
+        if not idempotency_key:
+            raise ValueError("重投必须指定新幂等键")
+        status, body = await self.get_job(job_id)._read("status", "body")
+        if status != b"failed":
+            raise ValueError("只能重投失败任务")
+        return await self._enqueue(decode(body or b""), EnqueueOptions(idempotency_key), job_id)
 
     def get_job(self, job_id: str) -> Job[Any]:
         self.route.parse(job_id)
@@ -208,13 +268,42 @@ class Runrill:
         return task
 
     async def enqueue(
-        self, name: str, args: Sequence[Any] = (), kwargs: Mapping[str, Any] | None = None
+        self,
+        name: str,
+        args: Sequence[Any] = (),
+        kwargs: Mapping[str, Any] | None = None,
+        *,
+        options: EnqueueOptions | None = None,
     ) -> Job[Any]:
         body = {"name": name, "args": list(args), "kwargs": dict(kwargs or {})}
+        return await self._enqueue(body, options or EnqueueOptions(), "")
+
+    async def _enqueue(self, body: Any, options: EnqueueOptions, parent: str) -> Job[Any]:
         self._resolve(body)
         payload = encode(body)
-        job_id = self.route.new_id()
-        keys = self._keys(job_id)
+        key = options.idempotency_key
+        digest = "-"
+        fingerprint = ""
+        if key is not None:
+            if type(key) is not str or not 1 <= len(key.encode()) <= 256:
+                raise ValueError("幂等键必须为 1–256 字节")
+            digest = sha256(key.encode()).hexdigest()
+            fingerprint = sha256((payload + "|" + parent).encode()).hexdigest()
+        job_id = self.route.new_id(key)
+        keys = self._keys(job_id, digest)
         db = await self._db()
-        actual = await db.eval(_scripts.ENQUEUE, len(keys), *keys, job_id, payload)
+        actual = await db.eval(
+            _scripts.ENQUEUE,
+            len(keys),
+            *keys,
+            job_id,
+            payload,
+            fingerprint,
+            self.max_pending,
+            parent,
+        )
+        if actual == b"conflict":
+            raise IdempotencyConflict("幂等键已被其他请求占用")
+        if actual == b"full":
+            raise QueueFull("分区已满")
         return self.get_job(actual.decode())
