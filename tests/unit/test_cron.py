@@ -2,8 +2,8 @@ from datetime import UTC, datetime
 
 import pytest
 
-from runrill import ConfigurationError, InvalidPayload, Runrill
-from runrill._scheduler import Scheduler, _Cron
+from runrill import ConfigurationError, InvalidPayload, Runrill, Scheduler
+from runrill._scheduler import _Cron
 
 
 @pytest.mark.parametrize(

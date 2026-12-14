@@ -8,8 +8,7 @@ from uuid import uuid4
 
 import pytest
 
-from runrill import ConfigurationError, Runrill, Worker
-from runrill._scheduler import Scheduler
+from runrill import ConfigurationError, Runrill, Scheduler, Worker
 
 
 def _register(app, *, interval=0.12, overlap="allow"):
