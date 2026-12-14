@@ -1,0 +1,131 @@
+name: Publish Runrill
+run-name: Runrill · ${{ inputs.target }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: 目标站点（verify 只校验，不上传）
+        type: choice
+        required: true
+        default: verify
+        options:
+          - verify
+          - testpypi
+          - pypi
+      version:
+        description: 发布时必须填写与 pyproject.toml 完全一致的版本号
+        type: string
+        required: false
+
+permissions: {}
+
+concurrency:
+  group: runrill-publish-${{ inputs.target }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.repository == 'cdkcyxws/runrill' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      artifact_id: ${{ steps.stage.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.12"
+          python-version: "3.14"
+          enable-cache: false
+      - run: uv build --no-sources
+      - run: uv run --no-project --python 3.14 python tests/package_check.py
+      - name: 核对版本、文件清单和正式发布前的 TestPyPI 摘要
+        shell: uv run --no-project --python 3.14 python {0}
+        env:
+          TARGET: ${{ inputs.target }}
+          REQUESTED_VERSION: ${{ inputs.version }}
+        run: |
+          import hashlib
+          import json
+          import os
+          import tomllib
+          import urllib.request
+          from pathlib import Path
+
+          target = os.environ["TARGET"]
+          version = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+          if target not in {"verify", "testpypi", "pypi"}:
+              raise SystemExit("未知发布目标")
+          if target != "verify" and os.environ["REQUESTED_VERSION"] != version:
+              raise SystemExit(f"发布需要明确输入当前版本 {version}")
+
+          files = [p for p in Path("dist").iterdir() if p.name != ".gitignore"]
+          expected = {f"runrill-{version}-py3-none-any.whl", f"runrill-{version}.tar.gz"}
+          if {p.name for p in files} != expected or any(p.is_symlink() or not p.is_file() for p in files):
+              raise SystemExit("发行目录必须只包含预期的 wheel 和 sdist")
+
+          if target == "pypi":
+              url = f"https://test.pypi.org/pypi/runrill/{version}/json"
+              with urllib.request.urlopen(url, timeout=20) as response:
+                  uploaded = json.load(response)["urls"]
+              actual = {f["filename"]: f["digests"]["sha256"] for f in uploaded if not f["yanked"]}
+              local = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in files}
+              if len(uploaded) != 2 or actual != local:
+                  raise SystemExit("请先在 TestPyPI 验证完全相同的两个发行包")
+      - id: stage
+        if: inputs.target == 'testpypi' || inputs.target == 'pypi'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: runrill-${{ github.run_attempt }}
+          path: |
+            dist/*.whl
+            dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  testpypi:
+    needs: build
+    if: inputs.target == 'testpypi' && needs.build.outputs.artifact_id != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: testpypi
+      url: https://test.pypi.org/project/runrill/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact_id }}
+          merge-multiple: true
+          digest-mismatch: error
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          repository-url: https://test.pypi.org/legacy/
+
+  pypi:
+    needs: build
+    if: inputs.target == 'pypi' && needs.build.outputs.artifact_id != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: pypi
+      url: https://pypi.org/project/runrill/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact_id }}
+          merge-multiple: true
+          digest-mismatch: error
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          repository-url: https://upload.pypi.org/legacy/
