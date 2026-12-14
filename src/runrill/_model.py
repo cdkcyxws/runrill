@@ -30,6 +30,19 @@ class ConfigurationError(RunrillError, ValueError):
     """队列配置不兼容。"""
 
 
+class IdempotencyConflict(RunrillError):
+    """同一幂等键对应不同请求。"""
+
+
+class QueueFull(RunrillError):
+    """分区达到积压限制。"""
+
+
+@dataclass(frozen=True)
+class EnqueueOptions:
+    idempotency_key: str | None = None
+
+
 class Status(StrEnum):
     QUEUED = "queued"
     RUNNING = "running"
@@ -44,8 +57,8 @@ def identifier(value: str) -> str:
 
 
 def positive(value: float) -> float:
-    if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
-        raise ValueError("需要有限正数")
+    if type(value) not in (int, float) or not 0 < value <= 315360000:
+        raise ValueError("需要正数且不超过十年")
     return value
 
 
