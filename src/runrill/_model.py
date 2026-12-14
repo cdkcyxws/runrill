@@ -4,6 +4,7 @@ import json
 import math
 import re
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from enum import StrEnum
 from hashlib import sha256
 from typing import Any
@@ -16,6 +17,14 @@ class RunrillError(Exception):
 
 class JobNotFound(RunrillError):
     """任务不存在或已过保留期。"""
+
+
+class JobCancelled(RunrillError):
+    """任务取消后无法获取结果。"""
+
+
+class LeaseLost(RunrillError):
+    """已失去写入权限。"""
 
 
 class JobFailed(RunrillError):
@@ -41,9 +50,39 @@ class QueueFull(RunrillError):
 @dataclass(frozen=True)
 class EnqueueOptions:
     idempotency_key: str | None = None
+    delay: float | None = None
+    run_at: datetime | None = None
+
+    def timing(self) -> tuple[int, int]:
+        if self.run_at is not None:
+            if (
+                not isinstance(self.run_at, datetime)
+                or self.delay is not None
+                or self.run_at.utcoffset() is None
+            ):
+                raise ValueError("run_at 需要时区且不可与 delay 共用")
+            delta = self.run_at - datetime(1970, 1, 1, tzinfo=UTC)
+            return (delta.days * 86400 + delta.seconds) * 1000 + (
+                delta.microseconds + 999
+            ) // 1000, 0
+        if self.delay is None or (type(self.delay) in (int, float) and self.delay == 0):
+            return 0, 1
+        return math.ceil(positive(self.delay) * 1000), 1
+
+
+@dataclass(frozen=True)
+class Progress:
+    revision: int
+    attempt: int
+    percent: float
+    message: str
+    stage: str
 
 
 class Status(StrEnum):
+    SCHEDULED = "scheduled"
+    RETRY_WAIT = "retry_wait"
+    CANCELLED = "cancelled"
     QUEUED = "queued"
     RUNNING = "running"
     SUCCEEDED = "succeeded"

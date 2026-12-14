@@ -6,12 +6,16 @@ from ._model import (
     EnqueueOptions,
     IdempotencyConflict,
     InvalidPayload,
+    JobCancelled,
     JobFailed,
     JobNotFound,
+    LeaseLost,
+    Progress,
     QueueFull,
     RunrillError,
     Status,
 )
+from ._scheduler import Scheduler
 from ._worker import Worker
 
 __all__ = [
@@ -20,11 +24,15 @@ __all__ = [
     "IdempotencyConflict",
     "InvalidPayload",
     "Job",
+    "JobCancelled",
     "JobFailed",
     "JobNotFound",
+    "LeaseLost",
+    "Progress",
     "QueueFull",
     "Runrill",
     "RunrillError",
+    "Scheduler",
     "Status",
     "Task",
     "TaskContext",
