@@ -1,0 +1,41 @@
+[project]
+name = "runrill"
+version = "0.1.0rc1"
+description = "基于 Redis Streams 的原生 asyncio 任务队列"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = ["redis>=8.1,<9"]
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+
+[project.urls]
+Repository = "https://github.com/cdkcyxws/runrill"
+
+[build-system]
+requires = ["uv_build>=0.13.12,<0.14"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "mypy>=2.4.1",
+    "pytest>=9.2",
+    "pytest-asyncio>=1.5",
+    "ruff>=0.17.7",
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+filterwarnings = ["error"]
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint]
+extend-select = ["I", "UP", "B", "ASYNC"]
+
+[tool.mypy]
+strict = true
+python_version = "3.11"
+files = ["src"]
