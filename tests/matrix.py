@@ -8,6 +8,8 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from failover import checked_container
+
 VERSIONS = ("3.11", "3.12", "3.13", "3.14", "3.15")
 CLIENTS = ("8.1.0", "8.2.0")
 
@@ -83,6 +85,9 @@ if __name__ == "__main__":
     parser.add_argument("--jobs", type=int, choices=range(1, 6), default=3)
     parser.add_argument("--full", action="store_true", help="所有组合均运行完整测试")
     options = parser.parse_args()
+    if not __debug__:
+        raise RuntimeError("请启用断言")
+    checked_container()
     pairs = [
         (p, r, options.full or (p, r) in {("3.11", "8.1.0"), ("3.14", "8.2.0"), ("3.15", "8.2.0")})
         for p in VERSIONS

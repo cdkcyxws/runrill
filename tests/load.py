@@ -73,7 +73,8 @@ async def measure(mode, options, count):
             await run
         elapsed = time.perf_counter() - start
         assert 1 <= peak <= 12 and not active
-        assert not (await db.xpending(ready, "workers"))["pending"]
+        pending = (await db.xpending(ready, "workers"))["pending"]
+        assert not pending
         assert not await db.xinfo_consumers(ready, "workers")
         assert not await db.zcard(app.route.prefix(0) + "leases")
         for i in range(0, count, 16):
@@ -96,7 +97,7 @@ async def measure(mode, options, count):
                 "stream_bytes": stream_bytes,
                 "python_peak_delta": tracemalloc.get_traced_memory()[1] - start_mem,
                 "submit_to_handler_end_p95_ms": round(statistics.quantiles(latency, n=100)[94], 1),
-                "pending": 0,
+                "pending": pending,
                 "leaked_async_tasks": len(leaked),
             }
         ),
@@ -110,6 +111,8 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if not 16 <= args.count <= 10000:
         parser.error("任务数应为 16 至 10000")
+    if not __debug__:
+        raise RuntimeError("请启用断言")
     checked_container()
     modes = {
         "standalone": {"url": "redis://127.0.0.1:16379"},
