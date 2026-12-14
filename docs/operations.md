@@ -32,6 +32,10 @@ ZADD ZCARD ZRANGEBYSCORE ZREVRANGEBYSCORE ZREM RPUSH LTRIM LRANGE PEXPIRE
 
 Sentinel 发现和 Cluster 节点发现需要额外命令。使用非零库还需 SELECT。部署前在隔离环境验证完整权限，避免脚本执行到中途才因命令权限不足而失败。按命名空间隔离业务，应用自己负责用户鉴权。不要允许非受信任用户写入 Redis、运行本地配置或调用重投命令。任务参数、返回值和进度会以明文 JSON 存储，避免包含凭据和个人信息。应用自写日志也需脱敏。
 
+## 类型与注册
+
+普通任务的提交签名保留业务参数。首个位置参数标注 `TaskContext` 时，框架自动注入上下文，调用方省略该参数。若首参是 `object` 或 `Any` 等宽泛类型，建议显式传 `@app.task(context=False)` 避免静态检查器将其推导成上下文。使用字符串化的类型别名时请显式指定 `context=True`。注册器不会执行注解字符串。
+
 ## 命令行与停机
 
 安装应用模块或用 `--app-dir` 指定受信任的绝对路径。以下命令假定模块 `jobs` 导出应用 `app` 和定时调度器 `scheduler`。模块导入只应创建配置和注册任务，避免顶层启动进程。命令行中不传 Redis 口令。

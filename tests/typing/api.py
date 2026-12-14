@@ -23,7 +23,13 @@ async def empty(ctx: TaskContext) -> None:
     await ctx.update_progress(100)
 
 
+@app.task(context=False)
+async def ordinary(value: object) -> int:
+    return int(bool(value))
+
+
 async def submit() -> None:
+    assert_type(await ordinary.enqueue(1), Job[int])
     assert_type(await basic.enqueue(3), Job[int])
     assert_type(await empty.enqueue(), Job[None])
     job = await contextual.enqueue(10, label="ready")
