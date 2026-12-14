@@ -75,7 +75,9 @@ class Worker:
         db = await self.app._db()
         token = uuid4().hex
         request = (job_id, mid, gen, self._owner, token)
-        claim = await db.eval(_scripts.CLAIM, len(keys), *keys, *request, self._lease)
+        claim = await db.eval(
+            _scripts.CLAIM, len(keys), *keys, *request, self._lease, self.app._ttl
+        )
         if not claim:
             return
         version, raw, fence, attempt = claim

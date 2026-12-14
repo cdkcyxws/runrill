@@ -33,6 +33,13 @@ local function queue(id, gen)
     local mid = redis.call('XADD', ready, '*', 'id', id, 'gen', gen)
     redis.call('HSET', job, 'status', 'queued', 'mid', mid, 'gen', gen)
 end
+local function linked(id)
+    local value = redis.call('GET', idem)
+    return field('idem') == idem and value and string.sub(value, 65) == id
+end
+local function broken(id)
+    return field('idem') ~= '' and not linked(id)
+end
 local function terminal(id, status, result, ttl)
     local mid = field('mid')
     if field('status') == 'running' then
@@ -44,7 +51,7 @@ local function terminal(id, status, result, ttl)
     redis.call('ZREM', scheduled, id)
     if status == 'failed' then redis.call('ZADD', dlq, now + ttl, id) end
     for _,key in ipairs({job, history, events}) do redis.call('PEXPIRE', key, ttl) end
-    if field('idem') ~= '' and field('idem') == idem then
+    if linked(id) then
         redis.call('PEXPIRE', idem, ttl)
     end
     if mid then ack(mid) end
@@ -90,6 +97,10 @@ if field('status') == 'running' then
     return nil
 end
 if field('status') ~= 'queued' then return nil end
+if broken(id) then
+    terminal(id, 'failed', 'invalid_index', ARGV[7])
+    return nil
+end
 local fence = tonumber(field('fence')) + 1
 local attempt = tonumber(field('attempt')) + 1
 redis.call('HSET', job, 'status', 'running', 'owner', owner, 'token', token,
@@ -137,7 +148,9 @@ if tonumber(field('until')) > now then
     redis.call('ZADD', leases, field('until'), id)
     return 0
 end
-if tonumber(field('lost')) >= 3 then
+if broken(id) then
+    terminal(id, 'failed', 'invalid_index', ttl)
+elseif tonumber(field('lost')) >= 3 then
     terminal(id, 'failed', 'lease_expired', ttl)
 else
     local mid = field('mid')

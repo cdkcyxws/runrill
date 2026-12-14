@@ -65,7 +65,7 @@ async def test_fence_and_recovery_limit(app):
         rows = await db.xreadgroup("workers", "old", {keys[0]: ">"}, count=1)
         mid, fields = rows[0][1][0]
         claim = [job.id, mid, fields[b"gen"], "old", uuid4().hex]
-        _, _, fence, number = await db.eval(_scripts.CLAIM, n, *keys, *claim, 100)
+        _, _, fence, number = await db.eval(_scripts.CLAIM, n, *keys, *claim, 100, app._ttl)
         assert fence == number == attempt
         proof = [*claim, fence]
         for i in range(1, 6):
@@ -107,6 +107,52 @@ async def test_wrongtype_and_limits(mode):
         try:
             assert await job.result(timeout=3) is None
             assert not await db.zcard(prefix + "leases")
+        finally:
+            worker.stop()
+            await runner
+
+
+@pytest.mark.parametrize("phase", ["queued", "expired"])
+async def test_invalid_index_does_not_block_queue(mode, phase):
+    async with Runrill(namespace=uuid4().hex, partitions=1, **mode) as app:
+
+        @app.task()
+        async def ok():
+            return 42
+
+        db = await app._db()
+        bad = await app.enqueue("ok", options=EnqueueOptions("first"))
+        keys = await app._transition_keys(bad.id)
+        good = await app.enqueue("ok", options=EnqueueOptions("second"))
+        if phase == "expired":
+            rows = await db.xreadgroup("workers", "old", {keys[0]: ">"}, count=1)
+            mid, fields = rows[0][1][0]
+            await db.eval(
+                _scripts.CLAIM,
+                len(keys),
+                *keys,
+                bad.id,
+                mid,
+                fields[b"gen"],
+                "old",
+                "token",
+                100,
+                app._ttl,
+            )
+            await asyncio.sleep(0.13)
+        await db.hset(keys[1], "idem", keys[6][:-64].encode() + b"\xff" * 64)
+        other = await app.enqueue("ok", options=EnqueueOptions("third"))
+        valid = (await app._transition_keys(good.id))[6]
+        await db.hset(app._keys(other.id)[1], "idem", valid)
+        worker = Worker(app, concurrency=1, lease=0.3)
+        runner = asyncio.create_task(worker.run())
+        try:
+            for job in (bad, other):
+                with pytest.raises(JobFailed, match="invalid_index"):
+                    await job.result(timeout=5)
+            assert await good.result(timeout=5) == 42
+            assert await app.enqueue("ok", options=EnqueueOptions("second")) == good
+            assert not runner.done()
         finally:
             worker.stop()
             await runner

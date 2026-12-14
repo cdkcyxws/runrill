@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from hashlib import sha256
@@ -225,10 +226,9 @@ class Runrill:
         db = await self._db()
         keys = self._keys(job_id)
         key = await db.hget(keys[1], "idem")
-        if key:
-            if not key.startswith(keys[6][:-1].encode()) or len(key) != len(keys[6]) + 63:
-                raise InvalidPayload("幂等索引不属于当前分区")
-            keys[6] = key.decode()
+        prefix = keys[6][:-1].encode()
+        if key and key.startswith(prefix) and re.fullmatch(rb"[0-9a-f]{64}", key[len(prefix) :]):
+            keys[6] = key.decode("ascii")
         return keys
 
     async def dead_letters(
