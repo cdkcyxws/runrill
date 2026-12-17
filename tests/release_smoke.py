@@ -12,12 +12,17 @@ from pathlib import Path
 
 from failover import checked_container
 from package_check import ROOT, check, require
+from release_artifacts import (
+    Artifact,
+    add_artifact_arguments,
+    isolated_env,
+    project_version,
+    select_artifact,
+)
 
 
-def smoke(artifact: Path, version: str) -> None:
-    env = dict(os.environ, PYTHONUTF8="1", RUNRILL_REDIS_URL="redis://127.0.0.1:16379")
-    for key in ("PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV"):
-        env.pop(key, None)
+def smoke(artifact: Artifact, python_version: str) -> None:
+    env = isolated_env(RUNRILL_REDIS_URL="redis://127.0.0.1:16379")
     with tempfile.TemporaryDirectory(prefix="runrill-smoke-") as tmp:
         work = Path(tmp)
         env_path = work / "env"
@@ -36,16 +41,10 @@ def smoke(artifact: Path, version: str) -> None:
                 encoding="utf-8",
             ).stdout.strip()
 
-        run("uv", "venv", "--python", version, env_path)
-        run("uv", "pip", "install", "--python", python, artifact)
+        run("uv", "venv", "--python", python_version, env_path)
+        run("uv", "pip", "install", "--link-mode", "copy", "--python", python, artifact.path)
         run("uv", "pip", "check", "--python", python)
-        probe = """import pathlib,sys,runrill,redis
-from importlib import metadata
-root=pathlib.Path(runrill.__file__)
-assert root.is_relative_to(sys.prefix)
-assert root.with_name('py.typed').is_file()
-print(metadata.version("runrill"),sys.version.split()[0],redis.__version__)"""
-        print(artifact.name, run(python, "-I", "-X", "utf8", "-c", probe))
+        print(run(python, "-I", "-X", "utf8", *artifact.probe_args()), flush=True)
         require("worker" in run(cli, "--help"), "命令行入口不可用")
         require(
             "scheduler" in run(python, "-I", "-X", "utf8", "-m", "runrill", "--help"),
@@ -84,15 +83,21 @@ print(metadata.version("runrill"),sys.version.split()[0],redis.__version__)"""
                 and [json.loads(x)["event"] for x in events.splitlines()] == ["started", "stopped"],
                 "Worker 未正常退出",
             )
-        print("安装、依赖、导入、进度、跨进程任务与命令行通过")
+        artifact.verify_digest()
+        print("安装、依赖、导入、进度、跨进程任务与命令行通过", flush=True)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--python", default=f"{sys.version_info.major}.{sys.version_info.minor}")
+    add_artifact_arguments(parser)
     args = parser.parse_args()
+    require(args.expected_version == project_version(), "源码包验收要求预期版本与工作区一致")
+    artifacts = [
+        select_artifact(args.artifact_dir, args.expected_version, sdist=sdist)
+        for sdist in (False, True)
+    ]
     checked_container()
-    check(ROOT / "dist")
-    for pattern in ("*.whl", "*.tar.gz"):
-        (path,) = (ROOT / "dist").glob("runrill-" + pattern)
-        smoke(path, args.python)
+    check(args.artifact_dir)
+    for artifact in artifacts:
+        smoke(artifact, args.python)
