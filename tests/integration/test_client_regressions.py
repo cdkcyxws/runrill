@@ -86,9 +86,9 @@ async def test_worker_propagates_script_acl_error():
                 with pytest.raises(ResponseError) as ordinary:
                     await db.eval("return redis.error_reply('ERR ordinary script failure')", 0)
                 assert not is_redis_access_error(ordinary.value)
-                # 启动已成功，首次维护在 Lua 内调用没有授权的 TIME。
+                # 启动已成功，首次维护先在 Lua 内检查没有授权的 XPENDING。
                 async with asyncio.timeout(2):
-                    with pytest.raises(ResponseError, match=r"^ACL failure in script:.*'time'"):
+                    with pytest.raises(ResponseError, match=r"^ACL failure in script:.*'xpending'"):
                         await Worker(app).run()
         finally:
             await admin.acl_deluser(user)

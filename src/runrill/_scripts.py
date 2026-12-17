@@ -424,18 +424,18 @@ if not retire(stream, owner) then redis.call('ZADD', retired, now, owner) end
 )
 
 PRUNE_DEAD = """
-local function prune_dead(index)
+local function prune_dead(index, now)
     local expired = redis.call('ZRANGEBYSCORE', index, '-inf', now, 'LIMIT', 0, 128)
     if #expired > 0 then redis.call('ZREM', index, unpack(expired)) end
 end
 """
 
 MAINTAIN = (
-    SERVER_TIME
-    + CONSUMER_CLEANUP
+    CONSUMER_CLEANUP
     + PRUNE_DEAD
     + """
 local ready, leases, scheduled, dlq, retired = unpack(KEYS)
+local now
 local function zset(key)
     local kind = redis.call('TYPE', key).ok
     return kind == 'none' or kind == 'zset'
@@ -458,8 +458,14 @@ for _, row in ipairs(rows) do
         end
     end
 end
+-- 分区索引为空时仍须检查 PEL，以接回消费者已读未领取的消息。
+if redis.call('EXISTS', leases, scheduled, dlq, retired) == 0 then
+    return {{}, {}, next_id, pending, true, true}
+end
+local t = redis.call('TIME')
+now = t[1] * 1000 + math.floor(t[2] / 1000)
 local valid_dlq = zset(dlq)
-if valid_dlq then prune_dead(dlq) end
+if valid_dlq then prune_dead(dlq, now) end
 local valid_retired = zset(retired)
 if valid_retired then
     for _, owner in ipairs(redis.call('ZRANGEBYSCORE', retired, '-inf', now, 'LIMIT', 0, 8)) do
@@ -479,7 +485,7 @@ DEAD = (
     SERVER_TIME
     + PRUNE_DEAD
     + """
-prune_dead(KEYS[1])
+prune_dead(KEYS[1], now)
 return redis.call('ZREVRANGEBYSCORE', KEYS[1], '+inf', '(' .. now, 'LIMIT', ARGV[1],ARGV[2])
 """
 )

@@ -50,6 +50,7 @@ class Worker:
         self._scan_index = 0
         self._scan_at = 0.0
         self._hot: int | None = None
+        self._ready_hints: dict[int, None] = {}
         self._warn_at = 0.0
         self._abandon = False
         self._running = False
@@ -229,14 +230,15 @@ class Worker:
 
     async def _due(
         self, db: Any, p: int, suffix: str, script: str, page: list[bytes] | None
-    ) -> None:
+    ) -> bool:
         if page is None:
             self._warn_record(p, suffix, "WRONGTYPE")
-            return
+            return False
         kept = 0
+        transitioned = False
         for raw in page:
             if self._stop.is_set():
-                return
+                return False
             try:
                 job_id = raw.decode()
                 if self.app.route.parse(job_id) != p:
@@ -247,18 +249,24 @@ class Worker:
                 continue
             try:
                 keys = await self.app._transition_keys(job_id)
-                await db.eval(script, len(keys), *keys, job_id, self.app._ttl)
+                if await db.eval(script, len(keys), *keys, job_id, self.app._ttl):
+                    transitioned = True
             except ResponseError as exc:
                 self._record_error(p, suffix, exc)
                 kept += 1
         # 成功提交移除了当前记录。翻页时只跳过仍留在索引中的异常记录。
         cursor = (p, suffix)
         self._offsets[cursor] = self._offsets.get(cursor, 0) + kept if len(page) == PAGE_SIZE else 0
+        return transitioned
 
     async def _maintain(self) -> None:
         db = await self.app._db()
         partitions = self.app.route.partitions
         batch = min(partitions, MAINTENANCE_BATCH)
+        now = asyncio.get_running_loop().time()
+        interval = min(0.2, self._lease / 2000) * batch / partitions
+        # 只追赶一批，避免暂停后连续补跑已错过的巡检。
+        self._scan_at = max((self._scan_at or now) + interval, now)
         targets = [(self._scan_index + i) % partitions for i in range(batch)]
         self._scan_index = (self._scan_index + batch) % partitions
         async with db.pipeline(transaction=False) as pipe:
@@ -298,8 +306,10 @@ class Worker:
                 self._warn_record(p, "dlq", "WRONGTYPE")
             if not retired:
                 self._warn_record(p, "retired", "WRONGTYPE")
-            await self._due(db, p, "leases", _scripts.RECOVER, leases)
-            await self._due(db, p, "scheduled", _scripts.PROMOTE, due)
+            recovered = await self._due(db, p, "leases", _scripts.RECOVER, leases)
+            promoted = await self._due(db, p, "scheduled", _scripts.PROMOTE, due)
+            if recovered or promoted:
+                self._ready_hints[p] = None
             for mid, fields in pending:
                 if self._stop.is_set():
                     return
@@ -310,10 +320,6 @@ class Worker:
                         await self._requeue(item)
                 except ResponseError as exc:
                     self._record_error(p, "检查待确认消息", exc)
-
-        # 按分区数分摊巡检间隔。从本轮完成时间计时，留出读取新消息的机会。
-        interval = min(0.2, self._lease / 2000)
-        self._scan_at = asyncio.get_running_loop().time() + interval * batch / partitions
 
     async def _read(self, db: Any, p: int, capacity: int) -> None:
         if self._stop.is_set():
@@ -365,13 +371,34 @@ class Worker:
             p = self._index
             self._index = (p + 1) % partitions
             await self._read(db, p, capacity)
+            self._ready_hints.pop(p, None)
             if item := await self._pop():
                 return item
+            # 常规游标先推进，再读取维护刚发现可能有消息的分区。
+            if i % READ_BATCH == 0 and self._ready_hints:
+                hint = next(iter(self._ready_hints))
+                del self._ready_hints[hint]
+                await self._read(db, hint, capacity)
+                if item := await self._pop():
+                    return item
         return None
 
     async def _pause(self, seconds: float) -> None:
         with suppress(TimeoutError):
             await asyncio.wait_for(self._stop.wait(), seconds)
+
+    async def _idle(self) -> None:
+        # 空队列按 poll_interval 重读，等待期间仍推进到期维护。
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self.poll_interval
+        while not self._stop.is_set():
+            now = loop.time()
+            if now >= deadline or self._ready_hints:
+                return
+            if now >= self._scan_at:
+                await self._maintain()
+            else:
+                await self._pause(min(deadline, self._scan_at) - now)
 
     async def _return_pending(self) -> None:
         with suppress(TimeoutError):
@@ -429,7 +456,7 @@ class Worker:
                         continue
                     item = await self._next(min(READ_BATCH, self.concurrency - len(active)))
                     if item is None:
-                        await self._pause(self.poll_interval)
+                        await self._idle()
                     elif self._stop.is_set():
                         await self._requeue(item, self._owner)
                     else:
