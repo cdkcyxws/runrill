@@ -8,7 +8,7 @@ import re
 from collections.abc import Mapping, Sequence
 from contextlib import AsyncExitStack
 from typing import Any
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from redis.asyncio import Redis, RedisCluster
 from redis.asyncio.connection import SSLConnection, parse_url
@@ -166,17 +166,19 @@ class Connection:
             return
 
         try:
+            if not isinstance(url, str) or re.search(r"[\x00-\x1f\x7f-\x9f]", url):
+                raise ValueError
             location = urlsplit(url)
+            query_db = parse_qs(location.query, keep_blank_values=True).get("db", [])
+            if query_db and (len(query_db) != 1 or not re.fullmatch(r"[0-9]+", query_db[0])):
+                raise ValueError
+            path_db = 0
             if location.scheme in ("redis", "rediss") and location.path not in ("", "/"):
                 path = unquote(location.path)
                 if not re.fullmatch(r"/[0-9]+", path):
                     raise ValueError
                 path_db = int(path[1:])
-            else:
-                path_db = 0
             parsed: dict[str, Any] = dict(parse_url(url))
-            if parsed.get("db", 0) < 0:
-                raise ValueError
         except (ValueError, TypeError):
             raise ConfigurationError("Redis URL 无效") from None
         if cluster and path_db != 0:

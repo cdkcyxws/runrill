@@ -19,7 +19,30 @@ from runrill._connection import _PrimarySentinel
 
 
 @pytest.mark.parametrize(
-    "suffix", ["/no_db", "/1/2", "/-1", "//1", "/1/", "/1%2F2", "/no_db?db=0", "/?db=-1"]
+    "suffix",
+    [
+        "/no_db",
+        "/1/2",
+        "/-1",
+        "//1",
+        "/1/",
+        "/1%2F2",
+        "/no_db?db=0",
+        "/1\n2",
+        "/1\r2",
+        "/1\t2",
+        "/0#\x00",
+        "/1?db=",
+        "/1?db",
+        "/1?db=1_2",
+        "/?db=-1",
+        "/?db=%2B1",
+        "/?db=%201",
+        "/?db=١",
+        "/?db=1&db=2",
+        "/?db=1&%64b=1",
+        "/?db=&db=2",
+    ],
 )
 def test_invalid_database_url(suffix):
     with pytest.raises(ConfigurationError) as exc:
@@ -28,7 +51,8 @@ def test_invalid_database_url(suffix):
 
 
 @pytest.mark.parametrize(
-    ("suffix", "db"), [("", 3), ("/", 3), ("/2", 2), ("/0?db=2", 2), ("/%32", 2)]
+    ("suffix", "db"),
+    [("", 3), ("/", 3), ("/2", 2), ("/0?db=2", 2), ("/%32", 2), ("/1?db=%30%32", 2)],
 )
 def test_valid_database_url(suffix, db):
     app = Runrill(f"rediss://someone:a%2Fb@[::1]:6380{suffix}", redis_options={"db": 3})

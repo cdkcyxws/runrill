@@ -50,7 +50,7 @@ if __name__ == "__main__":
     asyncio.run(main())
 ```
 
-The output is `25%`, `100%` and `42` on separate lines. The first parameter is injected when it is annotated as `TaskContext`. Functions without context work too. Keep CPU-intensive work off the event loop so other tasks and lease renewals can run.
+The output is `25%`, `100%` and `42` on separate lines. The handler reports both progress updates explicitly with `ctx.update_progress()`. It can still fail after reporting `100%`. Use `job.result()` to confirm success and get the return value. Runrill injects the first parameter when it is annotated as `TaskContext`. Handlers can omit it when they need no context. Keep CPU-intensive work off the event loop so other tasks and lease renewals can run.
 
 ## Separate the producer and workers
 
