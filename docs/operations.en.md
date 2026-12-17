@@ -37,11 +37,11 @@ Limit queue access to trusted processes. Give each Redis user a dedicated ACL an
 
 ```text
 PING EVAL TIME TYPE GET SET EXISTS HGET HSET HMGET HDEL HINCRBY
-XGROUP CREATE / DELCONSUMER, XREADGROUP XAUTOCLAIM XACK XADD XDEL XLEN XPENDING XRANGE
+XGROUP CREATE / DELCONSUMER, XREADGROUP XACK XADD XDEL XLEN XPENDING XRANGE
 ZADD ZCARD ZRANGEBYSCORE ZREVRANGEBYSCORE ZREM RPUSH LTRIM LRANGE PEXPIRE
 ```
 
-Sentinel and Cluster discovery require additional commands. Selecting a nonzero database also requires `SELECT`. Test the full permission set in an isolated environment before deployment. A missing permission can cause a script to fail after it has already made changes.
+Workers on `0.1.0rc2` also require `XAUTOCLAIM`. The newer worker scans recovery candidates with `XPENDING` and `XRANGE`. Keep `XAUTOCLAIM` available while any old workers can run, including during rollback. Sentinel and Cluster discovery require additional commands. Selecting a nonzero database also requires `SELECT`. Test the full permission set in an isolated environment before deployment. A missing permission can cause a script to fail after it has already made changes.
 
 Separate workloads by namespace. Your application is responsible for authenticating users and authorizing access. Prevent untrusted users from writing to Redis, loading local configuration modules, or redriving jobs. Runrill stores arguments, results, and progress as plaintext JSON. Keep credentials and personal information out of these fields and redact sensitive data in your application logs.
 
@@ -69,9 +69,17 @@ Reduce incoming submissions before sending a stop signal. For unattended deploym
 
 Once a worker stops taking new jobs, it waits up to 10 seconds by default for in-flight jobs to finish before requesting cancellation. Handlers should respond promptly to cancellation. Run CPU-intensive work in a separate execution environment. Suppressing `CancelledError` or blocking the event loop can delay timeouts, heartbeats, and shutdown. A process supervisor may need to terminate an unresponsive worker. Unacknowledged jobs with active leases become eligible for recovery after those leases expire.
 
+## Rolling upgrades and rollback
+
+Keep the Redis endpoint, queue configuration and handler signatures compatible. Test submissions, result reads, retries and recovery with both versions on an isolated queue before sharing production traffic. Start a replacement worker, verify a complete job and request shutdown of the old worker. Wait for its process to exit before removing its instance. Repeat one worker group at a time. Use the same sequence with the previous version to roll back. Keep old task handlers deployed until jobs that depend on them have drained, including delayed jobs and retries.
+
+During a `0.1.0rc2` worker’s shutdown, a message delivered just before the stop can remain pending without an execution lease. Other workers can recover it after the pending entry reaches their recovery threshold. With the default worker settings this can be around 30 seconds plus polling and load delays. The newer worker requeues unstarted deliveries during confirmed shutdown and leaves active attempts protected by their leases. It removes consumer records only for workers with a recorded exit, and only when they have no pending entries. A crash can still require lease-based recovery. Avoid manual consumer deletion while pending entries remain.
+
+If the stored configuration, payload format or handler signatures are incompatible, pause producers and periodic scheduling, drain work and use a separate namespace. Keep the previous namespace available for queries and reconciliation. See [the deployment guide](https://github.com/cdkcyxws/runrill/wiki/Deployment).
+
 ## Recovery and reconciliation
 
-- **Monitor each partition.** Track queue length, the earliest due time, pending entries in the consumer group, expired leases, and dead letters. Monitor Redis memory use and replication lag as well. Workers use `XAUTOCLAIM` to recover messages delivered by `XREADGROUP` before a worker acquired the job lease. Transferring a pending entry leaves an active lease intact.
+- **Monitor each partition.** Track queue length, the earliest due time, pending entries in the consumer group, expired leases, and dead letters. Monitor Redis memory use and replication lag as well. Compare pending entries with execution leases before diagnosing a job as stalled. Consumer records can outlive the process that created them.
 - **Distinguish lease recovery from retries.** Runrill can recover a job up to three times after its execution lease expires. A further expiry sends it to the dead-letter queue. The separate `max_retries` setting limits retries after handler failures or timeouts. Exponential backoff is capped at 86,400 seconds.
 - **Review failures before redriving.** Check the cause and any external effects of the original attempt. Only failed jobs can be redriven. Use a fresh idempotency key and reuse it only when repeating the same redrive request. The original job remains queryable during its retention period. Call `parent_id()` on the new job to find the original. Read dead letters one page at a time per partition. There is no cross-partition transaction. Runrill stores only error category codes. Complete reconciliation before the records expire.
 - **Handle missing replies.** If a Redis write may have succeeded but the reply was lost, look up the job or resubmit the same request with the same business idempotency key. Submitting again without a key may create multiple jobs. Deduplicate external effects such as payments, messages, and file writes by business ID. Use conditional updates or a transactional outbox where appropriate.

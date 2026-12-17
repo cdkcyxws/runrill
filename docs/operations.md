@@ -26,11 +26,11 @@ cluster = Runrill("redis://cluster-seed:6379/0", cluster=True)
 
 ```text
 PING EVAL TIME TYPE GET SET EXISTS HGET HSET HMGET HDEL HINCRBY
-XGROUP CREATE / DELCONSUMER, XREADGROUP XAUTOCLAIM XACK XADD XDEL XLEN XPENDING XRANGE
+XGROUP CREATE / DELCONSUMER, XREADGROUP XACK XADD XDEL XLEN XPENDING XRANGE
 ZADD ZCARD ZRANGEBYSCORE ZREVRANGEBYSCORE ZREM RPUSH LTRIM LRANGE PEXPIRE
 ```
 
-Sentinel 发现和 Cluster 节点发现需要额外命令。使用非零库还需 SELECT。部署前在隔离环境验证完整权限，避免脚本执行到中途才因命令权限不足而失败。按命名空间隔离业务，应用自己负责用户鉴权。不要允许非受信任用户写入 Redis、运行本地配置或调用重投命令。任务参数、返回值和进度会以明文 JSON 存储，避免包含凭据和个人信息。应用自写日志也需脱敏。
+`0.1.0rc2` 的 Worker 还需要 `XAUTOCLAIM`。新版 Worker 使用 `XPENDING` 和 `XRANGE` 扫描待恢复消息。滚动升级期间及仍需回退到旧版时，保留 `XAUTOCLAIM` 权限。Sentinel 发现和 Cluster 节点发现需要额外命令。使用非零库还需 `SELECT`。部署前在隔离环境验证完整权限，避免脚本执行到中途才因命令权限不足而失败。按命名空间隔离业务，应用自己负责用户鉴权。不要允许非受信任用户写入 Redis、运行本地配置或调用重投命令。任务参数、返回值和进度会以明文 JSON 存储，避免包含凭据和个人信息。应用自写日志也需脱敏。
 
 ## 类型与注册
 
@@ -50,9 +50,17 @@ runrill redrive jobs:app JOB_ID --idempotency-key UNIQUE_REQUEST_ID --confirm
 
 每进程有独立并发上限。先降低上游投递，再发停止信号。无交互终端时可指定 `--stop-file`，在受控目录创建该文件请求停止，重启前移走该文件。嵌入进程中调用 `worker.stop()` 后等待 `worker.run()` 返回，最后 `await app.aclose()`。停止领取后默认等待 10 秒，在途协程需及时响应取消。CPU 密集处理交给独立执行环境。吞掉 CancelledError 或阻塞事件循环会拖延超时、心跳和停机，必要时由进程管理器终止，未确认任务等待租约过期后恢复。
 
+## 滚动升级与回退
+
+保持 Redis 地址、队列配置和任务签名兼容。先在隔离队列验证两个版本的投递、结果、重试和恢复。启动接手的 Worker，验证一个完整任务后请求旧 Worker 停机，确认进程退出再移除实例。逐组替换，回退时用同样的顺序重新部署旧版。依赖旧处理函数的任务尚未排空时，继续部署相应注册，包括延迟任务和等待重试的任务。
+
+`0.1.0rc2` 的 Worker 停机时，刚读走但尚未领取的消息可能留在待确认列表中。接手者须等到该消息达到恢复所需的空闲时间。默认设置下可能约为 30 秒，实际还受轮询和负载影响。新版在确认停机的交接过程中重新投递未开工的消息，运行中的任务仍受租约保护。新版仅在记录了退出且待确认数为零时清理对应消费者。进程崩溃仍可能需要等待租约恢复。待确认记录存在时请勿手动删除消费者。
+
+配置、数据格式或任务签名不兼容时，暂停投递和周期调度、排空需迁移的任务，再切换到新命名空间。保留旧命名空间供查询和对账。参阅[生产部署指南](https://github.com/cdkcyxws/runrill/wiki/Deployment-zh)。
+
 ## 恢复与对账
 
-- 监控分区队列长度、最早到期时间、消费组 pending、过期租约、死信、Redis 内存和复制延迟。XREADGROUP 已读但未领取的记录由 XAUTOCLAIM 恢复。pending 转移不会撤销活租约。执行中租约过期后可恢复三次，仍然过期则进入死信。业务重试另按 `max_retries` 限制，指数退避最长 86400 秒。
+- 监控分区队列长度、最早到期时间、消费组 pending、过期租约、死信、Redis 内存和复制延迟。判断任务是否卡住前，对照待确认消息与有效租约。消费者记录可能在进程退出后仍然存在。执行中租约过期后可恢复三次，仍然过期则进入死信。业务重试另按 `max_retries` 限制，指数退避最长 86400 秒。
 - 手动重投前核实业务副作用和失败原因。仅重投失败任务，使用全新幂等键，重复同一重投请求可复用该键。旧任务仍可查询，新任务通过 `parent_id()` 关联原任务。按每个分区分页读取死信，无跨分区事务。错误只保存类别码。记录保留期结束前完成对账。
 - Redis 写入响应丢失时首先用同一业务幂等键及相同请求重投或查询。无幂等键的重复投递可能生成多个任务。外部支付、消息、文件写入等必须在业务端按业务 ID 去重，必要时使用条件更新或事务 Outbox。
 - 单分区 Lua 提供串行状态变更，脚本运行错误不会自动回滚。不要直接修改任务键、盲目裁剪 Stream 或清理 pending。出现异常索引、键类型冲突或内存写入失败时，先停写并保留现场，检查配置、ACL 和内存，再从业务侧与 Redis 状态对账。人为损坏索引可能遗留失联的幂等记录，无法确定归属时需人工核对。

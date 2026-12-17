@@ -2,7 +2,7 @@
 
 import unittest
 
-from package_check import ROOT, check_readme
+from package_check import README_EXTERNAL_LINKS, ROOT, check_readme
 
 
 class ReadmeTests(unittest.TestCase):
@@ -33,16 +33,23 @@ class ReadmeTests(unittest.TestCase):
             "[x](https://github.com/cdkcyxws/runrill/blob/other/LICENSE)",
             f"[x]({self.prefix}docs/missing.md)",
             f"[x]({self.prefix}license)",
+            "[x](https://github.com/cdkcyxws/runrill/wiki/Unlisted)",
+            "[x](https://github.com/cdkcyxws/runrill/wiki/Home-zh?raw=1)",
+            "[x](https://github.com/other/runrill/wiki)",
+            "[x](https://pypi.org/project/runrill/0.1.0rc3/)",
+            "[x](https://test.pypi.org/project/runrill/0.1.0rc2/)",
+            "[x](https://pypi.org/project/another-package/0.1.0rc2/)",
         ):
             with self.subTest(link=link), self.assertRaisesRegex(ValueError, "无效文件路径"):
                 check_readme("README.md", self.readme + b"\n\n" + link.encode())
 
     def test_missing_required_target(self) -> None:
-        changed = self.readme.replace(
-            (self.prefix + "LICENSE").encode(), (self.prefix + "README.zh-CN.md").encode()
-        )
-        with self.assertRaisesRegex(ValueError, "缺少链接"):
-            check_readme("README.md", changed)
+        for required in sorted(README_EXTERNAL_LINKS | {self.prefix + "LICENSE"}):
+            changed = self.readme.replace(
+                f"]({required})".encode(), f"]({self.prefix}README.zh-CN.md)".encode()
+            )
+            with self.subTest(required=required), self.assertRaisesRegex(ValueError, "缺少链接"):
+                check_readme("README.md", changed)
 
 
 if __name__ == "__main__":
