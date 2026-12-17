@@ -16,6 +16,10 @@ from ._model import InvalidPayload, decode, encode, positive
 logger = logging.getLogger("runrill.worker")
 REDIS_ERRORS = (RedisError, RedisClusterException, OSError)
 Message = tuple[str, bytes, bytes]
+Delivery = tuple[int, bytes, dict[bytes, bytes]]
+MAINTENANCE_BATCH = 8
+READ_BATCH = 8
+PAGE_SIZE = 16
 
 
 class Worker:
@@ -42,17 +46,37 @@ class Worker:
         self._stop = asyncio.Event()
         self._owner = uuid4().hex
         self._index = 0
+        self._scan_index = 0
         self._scan_at = 0.0
+        self._hot: int | None = None
         self._warn_at = 0.0
         self._abandon = False
+        self._running = False
         self._cursors: dict[int, bytes] = {}
-        self._pending: deque[Message] = deque()
+        self._offsets: dict[tuple[int, str], int] = {}
+        self._record_warn_at: dict[tuple[int, str], float] = {}
+        self._read_partitions: set[int] = set()
+        self._deliveries: set[int] = set()
+        self._pending: deque[Delivery] = deque()
 
     def _warn(self, message: str) -> None:
         now = asyncio.get_running_loop().time()
         if now >= self._warn_at:
             logger.warning("%s，队列 %s", message, self.app.route.queue)
             self._warn_at = now + 5
+
+    def _warn_record(self, p: int, operation: str, reason: str) -> None:
+        now = asyncio.get_running_loop().time()
+        key = (p, operation)
+        if now >= self._record_warn_at.get(key, 0):
+            logger.warning("Redis 记录异常，分区 %d，操作 %s，原因 %s", p, operation, reason)
+            self._record_warn_at[key] = now + 5
+
+    def _record_error(self, p: int, operation: str, exc: ResponseError) -> None:
+        reason = str(exc).split(" ", 1)[0]
+        if reason not in {"WRONGTYPE", "BADRECORD"}:
+            raise exc
+        self._warn_record(p, operation, reason)
 
     def stop(self) -> None:
         self._stop.set()
@@ -85,13 +109,20 @@ class Worker:
         return await task.fn(*args, **body["kwargs"])
 
     async def _execute(self, job_id: str, mid: bytes, gen: bytes) -> None:
-        keys = await self.app._transition_keys(job_id)
-        db = await self.app._db()
-        token = uuid4().hex
-        request = (job_id, mid, gen, self._owner, token)
-        claim = await db.eval(
-            _scripts.CLAIM, len(keys), *keys, *request, self._lease, self.app._ttl
-        )
+        try:
+            keys = await self.app._transition_keys(job_id)
+            db = await self.app._db()
+            if self._stop.is_set():
+                await self._requeue((job_id, mid, gen), self._owner)
+                return
+            token = uuid4().hex
+            request = (job_id, mid, gen, self._owner, token)
+            claim = await db.eval(
+                _scripts.CLAIM, len(keys), *keys, *request, self._lease, self.app._ttl
+            )
+        except ResponseError as exc:
+            self._record_error(self.app.route.parse(job_id), "领取任务", exc)
+            return
         if not claim:
             return
         version, raw, fence, attempt = claim
@@ -166,81 +197,200 @@ class Worker:
             await db.eval(_scripts.QUARANTINE, 2, prefix + "ready", prefix + "invalid", mid)
             return None
 
-    async def _due(self, p: int, suffix: str, script: str) -> None:
+    async def _requeue(self, item: Message, owner: str = "") -> None:
+        job_id, mid, gen = item
         db = await self.app._db()
-        index = self.app.route.prefix(p) + suffix
-        for raw in await db.eval(_scripts.DUE, 1, index):
+        ready, job, *_ = self.app._keys(job_id)
+        await db.eval(
+            _scripts.REQUEUE, 2, ready, job, job_id, mid, gen, owner, 0 if owner else self._lease
+        )
+
+    async def _due(
+        self, db: Any, p: int, suffix: str, script: str, page: list[bytes] | None
+    ) -> None:
+        if page is None:
+            self._warn_record(p, suffix, "WRONGTYPE")
+            return
+        kept = 0
+        for raw in page:
+            if self._stop.is_set():
+                return
             try:
                 job_id = raw.decode()
                 if self.app.route.parse(job_id) != p:
                     raise ValueError
             except ValueError:
-                await db.zrem(index, raw)
+                await db.zrem(self.app.route.prefix(p) + suffix, raw)
                 logger.warning("清理无效到期索引，分区 %d", p)
                 continue
-            keys = await self.app._transition_keys(job_id)
-            await db.eval(script, len(keys), *keys, job_id, self.app._ttl)
+            try:
+                keys = await self.app._transition_keys(job_id)
+                await db.eval(script, len(keys), *keys, job_id, self.app._ttl)
+            except ResponseError as exc:
+                self._record_error(p, suffix, exc)
+                kept += 1
+        # 成功提交移除了当前记录。翻页时只跳过仍留在索引中的异常记录。
+        cursor = (p, suffix)
+        self._offsets[cursor] = self._offsets.get(cursor, 0) + kept if len(page) == PAGE_SIZE else 0
 
     async def _maintain(self) -> None:
         db = await self.app._db()
-        for p in range(self.app.route.partitions):
+        partitions = self.app.route.partitions
+        batch = min(partitions, MAINTENANCE_BATCH)
+        targets = [(self._scan_index + i) % partitions for i in range(batch)]
+        self._scan_index = (self._scan_index + batch) % partitions
+        async with db.pipeline(transaction=False) as pipe:
+            for p in targets:
+                prefix = self.app.route.prefix(p)
+                pipe.eval(
+                    _scripts.MAINTAIN,
+                    5,
+                    prefix + "ready",
+                    prefix + "leases",
+                    prefix + "scheduled",
+                    prefix + "dlq",
+                    prefix + "retired",
+                    self._offsets.get((p, "leases"), 0),
+                    self._offsets.get((p, "scheduled"), 0),
+                    self._cursors.get(p, b"0-0"),
+                    self._lease,
+                    PAGE_SIZE,
+                )
             if self._stop.is_set():
                 return
-            prefix = self.app.route.prefix(p)
-            await self._due(p, "leases", _scripts.RECOVER)
-            await self._due(p, "scheduled", _scripts.PROMOTE)
-            await db.eval(_scripts.DEAD, 1, prefix + "dlq", 0, 0)
-            try:
-                rows = await db.xautoclaim(
-                    prefix + "ready",
-                    "workers",
-                    self._owner,
-                    self._lease,
-                    self._cursors.get(p, b"0-0"),
-                    count=1,
-                )
-            except ResponseError as exc:
-                if "NOGROUP" not in str(exc):
-                    raise
-                await self.app._group(db, p)
+            pages = await pipe.execute(raise_on_error=False)
+        for p, page in zip(targets, pages, strict=True):
+            if self._stop.is_set():
+                return
+            if isinstance(page, ResponseError):
+                if str(page).startswith("NOGROUP"):
+                    await self.app._group(db, p)
+                else:
+                    self._record_error(p, "维护队列", page)
                 continue
-            self._cursors[p] = rows[0]
-            for mid, fields in rows[1]:
-                if item := await self._message(p, mid, fields):
-                    self._pending.append(item)
+            if isinstance(page, Exception):
+                raise page
+            leases, due, cursor, pending, dlq, retired = page
+            self._cursors[p] = cursor
+            if not dlq:
+                self._warn_record(p, "dlq", "WRONGTYPE")
+            if not retired:
+                self._warn_record(p, "retired", "WRONGTYPE")
+            await self._due(db, p, "leases", _scripts.RECOVER, leases)
+            await self._due(db, p, "scheduled", _scripts.PROMOTE, due)
+            for mid, fields in pending:
+                if self._stop.is_set():
+                    return
+                try:
+                    if item := await self._message(
+                        p, mid, dict(zip(fields[::2], fields[1::2], strict=True))
+                    ):
+                        await self._requeue(item)
+                except ResponseError as exc:
+                    self._record_error(p, "检查待确认消息", exc)
 
-    async def _next(self) -> Message | None:
+        # 按分区数分摊巡检间隔。从本轮完成时间计时，留出读取新消息的机会。
+        interval = min(0.2, self._lease / 2000)
+        self._scan_at = asyncio.get_running_loop().time() + interval * batch / partitions
+
+    async def _read(self, db: Any, p: int, capacity: int) -> None:
+        if self._stop.is_set():
+            return
+        stream = self.app.route.prefix(p) + "ready"
+        self._read_partitions.add(p)
+        try:
+            rows = await db.xreadgroup("workers", self._owner, {stream: ">"}, count=capacity)
+            if rows:
+                self._deliveries.add(p)
+                self._hot = p
+                self._pending.extend((p, mid, fields) for mid, fields in rows[0][1])
+            elif self._hot == p:
+                self._hot = None
+        except ResponseError as exc:
+            if str(exc).startswith("NOGROUP"):
+                await self.app._group(db, p)
+            else:
+                self._record_error(p, "读取队列", exc)
+
+    async def _pop(self) -> Message | None:
+        while self._pending and not self._stop.is_set():
+            p, mid, fields = self._pending.popleft()
+            try:
+                if item := await self._message(p, mid, fields):
+                    return item
+            except ResponseError as exc:
+                self._record_error(p, "解析队列消息", exc)
+        return None
+
+    async def _next(self, capacity: int) -> Message | None:
         db = await self.app._db()
         loop = asyncio.get_running_loop()
-        if not self._pending and loop.time() >= self._scan_at:
-            self._scan_at = loop.time() + min(0.2, self._lease / 2000)
-            await self._maintain()
-        if self._pending:
-            return self._pending.popleft()
-        for _ in range(self.app.route.partitions):
+        partitions = self.app.route.partitions
+        for i in range(partitions):
+            if self._stop.is_set():
+                return None
+            if i % READ_BATCH == 0 and loop.time() >= self._scan_at:
+                await self._maintain()
+                if self._stop.is_set():
+                    return None
+            if item := await self._pop():
+                return item
+            # 给刚有工作的分区一次额外机会，固定游标仍推进以发现其他分区的新工作。
+            if i == READ_BATCH and self._hot is not None and self._hot != self._index:
+                await self._read(db, self._hot, capacity)
+                if item := await self._pop():
+                    return item
             p = self._index
-            self._index = (p + 1) % self.app.route.partitions
-            stream = self.app.route.prefix(p) + "ready"
-            rows = await db.xreadgroup("workers", self._owner, {stream: ">"}, count=1)
-            if rows:
-                mid, fields = rows[0][1][0]
-                return await self._message(p, mid, fields)
+            self._index = (p + 1) % partitions
+            await self._read(db, p, capacity)
+            if item := await self._pop():
+                return item
         return None
 
     async def _pause(self, seconds: float) -> None:
         with suppress(TimeoutError):
             await asyncio.wait_for(self._stop.wait(), seconds)
 
+    async def _return_pending(self) -> None:
+        with suppress(TimeoutError):
+            async with asyncio.timeout(1):
+                while self._pending:
+                    p, mid, fields = self._pending.popleft()
+                    with suppress(*REDIS_ERRORS):
+                        if item := await self._message(p, mid, fields):
+                            await self._requeue(item, self._owner)
+
     async def _retire(self) -> None:
+        if not self._read_partitions:
+            return
         db = await self.app._db()
+        partitions = [*self._deliveries, *self._read_partitions.difference(self._deliveries)]
         with suppress(*REDIS_ERRORS, TimeoutError):
             async with asyncio.timeout(1):
-                for p in range(self.app.route.partitions):
-                    stream = self.app.route.prefix(p) + "ready"
-                    await db.eval(_scripts.RETIRE, 1, stream, self._owner)
+                for i in range(0, len(partitions), MAINTENANCE_BATCH):
+                    async with db.pipeline(transaction=False) as pipe:
+                        targets = partitions[i : i + MAINTENANCE_BATCH]
+                        for p in targets:
+                            prefix = self.app.route.prefix(p)
+                            pipe.eval(
+                                _scripts.RETIRE,
+                                2,
+                                prefix + "ready",
+                                prefix + "retired",
+                                self._owner,
+                            )
+                        results = await pipe.execute(raise_on_error=False)
+                    for p, result in zip(targets, results, strict=True):
+                        if isinstance(result, ResponseError) and str(result).startswith(
+                            "WRONGTYPE"
+                        ):
+                            self._warn_record(p, "退役消费者", "WRONGTYPE")
 
     async def run(self) -> None:
         await self.app.start()
+        if self._running:
+            raise RuntimeError("Worker 已在运行")
+        self._running = True
         active: set[asyncio.Task[None]] = set()
         try:
             while not self._stop.is_set():
@@ -255,19 +405,26 @@ class Worker:
                             return_when=asyncio.FIRST_COMPLETED,
                         )
                         continue
-                    item = await self._next()
+                    item = await self._next(min(READ_BATCH, self.concurrency - len(active)))
                     if item is None:
                         await self._pause(self.poll_interval)
-                    elif not self._stop.is_set():
+                    elif self._stop.is_set():
+                        await self._requeue(item, self._owner)
+                    else:
                         active.add(asyncio.create_task(self._execute(*item)))
                 except REDIS_ERRORS:
                     self._warn("Redis 操作失败，将重新检查队列")
                     await self._pause(max(self.poll_interval, 0.1))
         finally:
-            if active:
-                _, pending = await asyncio.wait(active, timeout=self.shutdown_timeout)
-                self._abandon = bool(pending)
-                for t in pending:
-                    t.cancel()
-                await asyncio.gather(*active, return_exceptions=True)
-            await self._retire()
+            self._stop.set()
+            try:
+                await self._return_pending()
+                if active:
+                    _, pending = await asyncio.wait(active, timeout=self.shutdown_timeout)
+                    self._abandon = bool(pending)
+                    for t in pending:
+                        t.cancel()
+                    await asyncio.gather(*active, return_exceptions=True)
+                await self._retire()
+            finally:
+                self._running = False

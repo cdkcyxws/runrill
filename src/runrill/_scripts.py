@@ -107,8 +107,11 @@ if broken(id) then
     terminal(id, 'failed', 'invalid_index', ARGV[7])
     return nil
 end
-local fence = tonumber(field('fence')) + 1
-local attempt = tonumber(field('attempt')) + 1
+local fence = tonumber(field('fence'))
+local attempt = tonumber(field('attempt'))
+if not fence or not attempt then return redis.error_reply('BADRECORD invalid attempt fields') end
+fence = fence + 1
+attempt = attempt + 1
 redis.call('HDEL', job, 'progress')
 redis.call('HSET', job, 'status', 'running', 'owner', owner, 'token', token,
     'started', now, 'until', now + lease, 'attempt', attempt, 'fence', fence)
@@ -155,12 +158,6 @@ return 1
 """
 )
 
-DUE = """
-local t = redis.call('TIME')
-local now = t[1] * 1000 + math.floor(t[2] / 1000)
-return redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', now, 'LIMIT', 0, 32)
-"""
-
 RECOVER = (
     COMMON
     + """
@@ -169,7 +166,14 @@ if field('status') ~= 'running' then
     redis.call('ZREM', leases, id)
     return 0
 end
-if tonumber(field('until')) > now then
+local expires = tonumber(field('until'))
+local lost = tonumber(field('lost'))
+local gen = tonumber(field('gen'))
+local mid = field('mid')
+if not expires or not lost or not gen or not mid or not string.match(mid, '^%d+%-%d+$') then
+    return redis.error_reply('BADRECORD invalid lease fields')
+end
+if expires > now then
     redis.call('ZADD', leases, field('until'), id)
     return 0
 end
@@ -177,13 +181,11 @@ if field('cancel') then
     terminal(id, 'cancelled', 'cancelled', ttl)
 elseif broken(id) then
     terminal(id, 'failed', 'invalid_index', ttl)
-elseif tonumber(field('lost')) >= 3 then
+elseif lost >= 3 then
     terminal(id, 'failed', 'lease_expired', ttl)
 else
-    local mid = field('mid')
-    local gen = tonumber(field('gen')) + 1
     record('lease_expired')
-    queue(id, gen)
+    queue(id, gen + 1)
     redis.call('HINCRBY', job, 'lost', 1)
     redis.call('HDEL', job, 'owner', 'token', 'until')
     redis.call('ZREM', leases, id)
@@ -201,8 +203,17 @@ if field('status') ~= 'scheduled' and field('status') ~= 'retry_wait' then
     redis.call('ZREM', scheduled, id)
     return 0
 end
-if tonumber(field('due')) > now then return 0 end
-queue(id, field('gen'))
+local due = tonumber(field('due'))
+local gen = field('gen')
+if not due or not gen or not string.match(gen, '^%d+$')
+        or string.len(gen) > 10 or tonumber(gen) == 0 then
+    return redis.error_reply('BADRECORD invalid schedule fields')
+end
+if due > now then
+    redis.call('ZADD', scheduled, due, id)
+    return 0
+end
+queue(id, gen)
 redis.call('ZREM', scheduled, id)
 return 1
 """
@@ -237,23 +248,113 @@ return revision
 )
 
 QUARANTINE = """
+if #redis.call('XPENDING', KEYS[1], 'workers', ARGV[1], ARGV[1], 1) == 0 then return 0 end
 redis.call('XADD', KEYS[2], 'MAXLEN', 100, '*', 'mid', ARGV[1], 'reason', 'bad_message')
 redis.call('XACK', KEYS[1], 'workers', ARGV[1])
 return redis.call('XDEL', KEYS[1], ARGV[1])
 """
 
-RETIRE = """
-local entries = redis.call('XPENDING', KEYS[1], 'workers', '-', '+', 1, ARGV[1])
-if #entries == 0 then
-    redis.call('XGROUP', 'DELCONSUMER', KEYS[1], 'workers', ARGV[1])
+REQUEUE = """
+local stream, job = unpack(KEYS)
+local id, mid, gen, owner, idle = unpack(ARGV)
+local entries = redis.call('XPENDING', stream, 'workers', mid, mid, 1)
+local entry = entries[1]
+if not entry or (owner ~= '' and entry[2] ~= owner) or entry[3] < tonumber(idle) then
+    return 0
 end
-return #entries
+local current = redis.call('HMGET', job, 'status', 'mid', 'gen')
+if current[2] == mid then
+    if current[1] ~= 'queued' or current[3] ~= gen then return 0 end
+    local replacement = redis.call('XADD', stream, '*', 'id', id, 'gen', gen)
+    redis.call('HSET', job, 'mid', replacement)
+end
+redis.call('XACK', stream, 'workers', mid)
+redis.call('XDEL', stream, mid)
+return 1
 """
 
-DEAD = """
+SERVER_TIME = """
 local t = redis.call('TIME')
 local now = t[1] * 1000 + math.floor(t[2] / 1000)
-local expired = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', now, 'LIMIT', 0, 128)
-if #expired > 0 then redis.call('ZREM', KEYS[1], unpack(expired)) end
+"""
+
+CONSUMER_CLEANUP = """
+local function retire(stream, owner)
+    if #redis.call('XPENDING', stream, 'workers', '-', '+', 1, owner) ~= 0 then
+        return false
+    end
+    redis.call('XGROUP', 'DELCONSUMER', stream, 'workers', owner)
+    return true
+end
+"""
+
+RETIRE = (
+    SERVER_TIME
+    + CONSUMER_CLEANUP
+    + """
+local stream, retired = unpack(KEYS)
+local owner = ARGV[1]
+if not retire(stream, owner) then redis.call('ZADD', retired, now, owner) end
+"""
+)
+
+PRUNE_DEAD = """
+local function prune_dead(index)
+    local expired = redis.call('ZRANGEBYSCORE', index, '-inf', now, 'LIMIT', 0, 128)
+    if #expired > 0 then redis.call('ZREM', index, unpack(expired)) end
+end
+"""
+
+MAINTAIN = (
+    SERVER_TIME
+    + CONSUMER_CLEANUP
+    + PRUNE_DEAD
+    + """
+local ready, leases, scheduled, dlq, retired = unpack(KEYS)
+local function zset(key)
+    local kind = redis.call('TYPE', key).ok
+    return kind == 'none' or kind == 'zset'
+end
+local function due(key, offset)
+    if not zset(key) then return false end
+    return redis.call('ZRANGEBYSCORE', key, '-inf', now, 'LIMIT', offset, ARGV[5])
+end
+local start = ARGV[3] == '0-0' and '-' or '(' .. ARGV[3]
+local rows = redis.call('XPENDING', ready, 'workers', start, '+', ARGV[5])
+local next_id = #rows == tonumber(ARGV[5]) and rows[#rows][1] or '0-0'
+local pending = {}
+for _, row in ipairs(rows) do
+    if row[3] >= tonumber(ARGV[4]) then
+        local entries = redis.call('XRANGE', ready, row[1], row[1], 'COUNT', 1)
+        if #entries > 0 then
+            table.insert(pending, entries[1])
+        else
+            redis.call('XACK', ready, 'workers', row[1])
+        end
+    end
+end
+local valid_dlq = zset(dlq)
+if valid_dlq then prune_dead(dlq) end
+local valid_retired = zset(retired)
+if valid_retired then
+    for _, owner in ipairs(redis.call('ZRANGEBYSCORE', retired, '-inf', now, 'LIMIT', 0, 8)) do
+        if retire(ready, owner) then
+            redis.call('ZREM', retired, owner)
+        else
+            redis.call('ZADD', retired, now + 100, owner)
+        end
+    end
+end
+return {due(leases, ARGV[1]), due(scheduled, ARGV[2]), next_id, pending,
+    valid_dlq, valid_retired}
+"""
+)
+
+DEAD = (
+    SERVER_TIME
+    + PRUNE_DEAD
+    + """
+prune_dead(KEYS[1])
 return redis.call('ZREVRANGEBYSCORE', KEYS[1], '+inf', '(' .. now, 'LIMIT', ARGV[1],ARGV[2])
 """
+)
