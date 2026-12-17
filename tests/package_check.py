@@ -45,7 +45,7 @@ LICENSE_HASH = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30
 README_EXTERNAL_LINKS = {
     "https://github.com/cdkcyxws/runrill/wiki",
     "https://github.com/cdkcyxws/runrill/wiki/Home-zh",
-    "https://pypi.org/project/runrill/0.1.0rc2/",
+    "https://pypi.org/project/runrill/",
 }
 
 
@@ -153,6 +153,7 @@ def check_metadata(data: bytes, project: dict[str, Any]) -> None:
         "License-File: LICENSE",
         "Requires-Dist: redis>=8.1,<9",
         "Requires-Python: >=3.11",
+        "Project-URL: Documentation, https://github.com/cdkcyxws/runrill/wiki",
         "Project-URL: Repository, https://github.com/cdkcyxws/runrill",
         "Description-Content-Type: text/markdown",
         "Keywords: " + ",".join(project["keywords"]),

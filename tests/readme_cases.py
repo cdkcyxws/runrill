@@ -16,6 +16,15 @@ class ReadmeTests(unittest.TestCase):
             with self.subTest(name=name):
                 check_readme(name, (ROOT / name).read_bytes())
 
+    def test_stable_installation(self) -> None:
+        for name in ("README.md", "README.zh-CN.md"):
+            with self.subTest(name=name):
+                text = (ROOT / name).read_text(encoding="utf-8")
+                first_command = text.split("```sh\n", 1)[1].split("\n```", 1)[0]
+                self.assertEqual(first_command, "python -m pip install runrill")
+                self.assertIn("python -m pip install --upgrade runrill", text)
+                self.assertNotIn("0.1.0rc3", text)
+
     def test_code_examples_are_not_links(self) -> None:
         check_readme(
             "README.md", self.readme + b"\n\n" + b"`[x](missing)`\n\n~~~\n[x](missing)\n~~~\n"
@@ -36,6 +45,7 @@ class ReadmeTests(unittest.TestCase):
             "[x](https://github.com/cdkcyxws/runrill/wiki/Unlisted)",
             "[x](https://github.com/cdkcyxws/runrill/wiki/Home-zh?raw=1)",
             "[x](https://github.com/other/runrill/wiki)",
+            "[x](https://pypi.org/project/runrill/0.1.0rc2/)",
             "[x](https://pypi.org/project/runrill/0.1.0rc3/)",
             "[x](https://test.pypi.org/project/runrill/0.1.0rc2/)",
             "[x](https://pypi.org/project/another-package/0.1.0rc2/)",

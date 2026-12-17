@@ -6,11 +6,13 @@ Runrill 是基于 Redis Streams 的原生 `asyncio` 任务队列，适合需要�
 
 ## 安装并运行第一个任务
 
-在已激活的 Python 3.11+ 虚拟环境中安装 [0.1.0rc2 发行候选](https://pypi.org/project/runrill/0.1.0rc2/)。唯一直接运行依赖为 redis-py。
+在 Python 3.11+ 虚拟环境中从 [PyPI 安装 Runrill](https://pypi.org/project/runrill/)。唯一直接运行依赖为 redis-py。
 
 ```sh
-python -m pip install runrill==0.1.0rc2
+python -m pip install runrill
 ```
+
+从 `0.1.0rc2` 升级时，请在软件源提供 `0.1.0` 后运行 `python -m pip install --upgrade runrill`，并参考[滚动升级指引](https://github.com/cdkcyxws/runrill/blob/main/docs/operations.md)。如果软件源暂时只有预发行版，可用 `python -m pip install runrill==0.1.0rc2` 体验下方示例。
 
 将下方代码保存为 `demo.py`，运行 `python demo.py`。默认使用 `127.0.0.1:6379` 的专用测试 Redis，可用 `RUNRILL_REDIS_URL` 指定其他单机测试地址。从源码运行可参考 [examples/quickstart.py](https://github.com/cdkcyxws/runrill/blob/main/examples/quickstart.py)。
 

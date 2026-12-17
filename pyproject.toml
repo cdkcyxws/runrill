@@ -1,6 +1,6 @@
 [project]
 name = "runrill"
-version = "0.1.0rc3"
+version = "0.1.0"
 description = "基于 Redis Streams 的原生 asyncio 任务队列"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -9,7 +9,6 @@ license = "Apache-2.0"
 license-files = ["LICENSE"]
 keywords = ["asyncio", "redis", "streams", "task-queue"]
 classifiers = [
-    "Development Status :: 4 - Beta",
     "Framework :: AsyncIO",
     "Programming Language :: Python :: 3 :: Only",
     "Programming Language :: Python :: 3.11",
@@ -24,6 +23,7 @@ classifiers = [
 runrill = "runrill._cli:main"
 
 [project.urls]
+Documentation = "https://github.com/cdkcyxws/runrill/wiki"
 Repository = "https://github.com/cdkcyxws/runrill"
 
 [build-system]

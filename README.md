@@ -6,11 +6,13 @@ Runrill is a native `asyncio` task queue for long-running jobs on Redis Streams.
 
 ## Install and run a job
 
-In an active Python 3.11+ virtual environment, install the [0.1.0rc2 release candidate](https://pypi.org/project/runrill/0.1.0rc2/). The only direct runtime dependency is redis-py.
+Install [Runrill from PyPI](https://pypi.org/project/runrill/) in a Python 3.11+ virtual environment. The only direct runtime dependency is redis-py.
 
 ```sh
-python -m pip install runrill==0.1.0rc2
+python -m pip install runrill
 ```
+
+Upgrading from `0.1.0rc2`? Once `0.1.0` is available on your package index, run `python -m pip install --upgrade runrill` and follow the [rolling upgrade guide](https://github.com/cdkcyxws/runrill/blob/main/docs/operations.en.md). If your index still lists only prereleases, you can try the demo with `python -m pip install runrill==0.1.0rc2`.
 
 Save the following as `demo.py` and run `python demo.py`. It uses a dedicated test Redis at `127.0.0.1:6379` by default. Set `RUNRILL_REDIS_URL` for another standalone test instance. For a source checkout, see [examples/quickstart.py](https://github.com/cdkcyxws/runrill/blob/main/examples/quickstart.py).
 
