@@ -143,8 +143,24 @@ def members(path: Path, version: str) -> dict[str, bytes]:
 def select_artifact(directory: Path, version: str, *, sdist: bool = False) -> Artifact:
     if re.fullmatch(r"\d+\.\d+\.\d+(?:rc\d+)?", version, flags=re.ASCII) is None:
         raise ValueError(f"预期版本无效：{version}")
-    suffix = ".tar.gz" if sdist else "-py3-none-any.whl"
-    path = directory.resolve() / f"runrill-{version}{suffix}"
+    base = f"runrill-{version}"
+    wheel_name, sdist_name = f"{base}-py3-none-any.whl", f"{base}.tar.gz"
+    directory = directory.resolve()
+    path = directory / (sdist_name if sdist else wheel_name)
+    if directory.is_dir():
+        unexpected = sorted(
+            entry.name
+            for entry in directory.iterdir()
+            if entry.name.casefold().startswith(("runrill-", "runrill_", "runrill."))
+            and entry.name.casefold().endswith(
+                (".whl", ".tar.gz", ".zip", ".tgz", ".tar", ".tar.bz2", ".tar.xz")
+            )
+            and entry.name not in {wheel_name, sdist_name}
+        )
+        if unexpected:
+            raise ValueError(
+                f"工件目录含预期版本 {version} 以外或命名无效的 Runrill 包：{unexpected}"
+            )
     if not path.is_file():
         raise FileNotFoundError(f"找不到期望的发行工件：{path}")
     if (digests := manifest_digests(path.parent)) is not None:

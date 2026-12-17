@@ -24,6 +24,7 @@ from release_artifacts import (
 from rolling_peer import LEASE, RETRY_DELAY
 
 BASELINE = "0.1.0rc2"
+READ_LEASE = 2.0
 MODES = {
     "standalone": {"url": f"redis://127.0.0.1:{lab.STANDALONE}"},
     "sentinel": {
@@ -79,7 +80,12 @@ class Peer:
 
 @asynccontextmanager
 async def launch(
-    installation: tuple[Path, dict[str, str]], mode: str, namespace: str, env: dict[str, str]
+    installation: tuple[Path, dict[str, str]],
+    mode: str,
+    namespace: str,
+    env: dict[str, str],
+    *,
+    lease: float = LEASE,
 ) -> AsyncIterator[Peer]:
     python, evidence = installation
     process = await asyncio.create_subprocess_exec(
@@ -90,6 +96,7 @@ async def launch(
         ROOT / "tests" / "rolling_peer.py",
         namespace,
         json.dumps(MODES[mode]),
+        str(lease),
         cwd=python.parents[2],
         env=env,
         stdin=asyncio.subprocess.PIPE,
@@ -161,6 +168,95 @@ async def completed(
         f"任务 {job_id} 终态或进度快照不符：{state}",
     )
     return record
+
+
+async def empty_queue(peer: Peer) -> list[dict[str, Any]]:
+    queue = await peer.call("queue")
+    require(
+        all(
+            row["groups"] == ["workers"]
+            and not any(row[key] for key in ("pending", "ready", "leases", "scheduled", "dead"))
+            for row in queue
+        ),
+        f"队列残留消息或索引：{queue}",
+    )
+    return queue
+
+
+async def handoff_unclaimed_read(
+    mode: str,
+    source: tuple[Path, dict[str, str]],
+    target: tuple[Path, dict[str, str]],
+    env: dict[str, str],
+    *,
+    wait_for_idle: bool,
+) -> dict[str, Any]:
+    namespace = uuid4().hex
+    async with (
+        launch(source, mode, namespace, env, lease=READ_LEASE) as outgoing,
+        launch(target, mode, namespace, env, lease=READ_LEASE) as incoming,
+    ):
+        payload = "unclaimed-read"
+        job_id = await outgoing.call("enqueue", task="short", payload=payload)
+        await outgoing.call("pause_read", job_id=job_id)
+        await outgoing.call("start")
+        read = await outgoing.call("await_read")
+        before = await incoming.call("delivery", job_id=job_id)
+        pending = before["pending"]
+        require(
+            before["status"] == "queued"
+            and before["generation"] == 1
+            and before["attempt"] == 0
+            and before["mid"] == read["mid"]
+            and pending is not None
+            and pending["consumer"] == read["owner"]
+            and pending["deliveries"] == 1,
+            f"未捕获已读未领取状态：{before}，XREADGROUP 返回：{read}",
+        )
+        await outgoing.call("stop")
+        await outgoing.call("resume_read")
+        await outgoing.call("drain")
+        await outgoing.close()
+
+        after = await incoming.call("delivery", job_id=job_id)
+        require(
+            after["status"] == "queued" and after["generation"] == 1 and after["attempt"] == 0,
+            f"正常停机改变未领取任务的状态或尝试次数：{after}",
+        )
+        if wait_for_idle:
+            require(
+                after["mid"] == before["mid"]
+                and after["pending"] is not None
+                and after["pending"]["consumer"] == read["owner"],
+                f"基线停机未保留原 PEL 条目：{after}",
+            )
+        else:
+            require(
+                after["mid"] != before["mid"] and after["pending"] is None,
+                f"候选停机未立即归还未领取消息：{after}",
+            )
+        await incoming.call("start")
+        record = await completed(incoming, job_id, incoming, payload, [(incoming, 1, 100)])
+        started = record["history"][0]["started"]
+        read_to_start = started - before["observed_ms"] + pending["idle_ms"]
+        lease_ms = round(READ_LEASE * 1000)
+        require(
+            (read_to_start >= lease_ms) == wait_for_idle,
+            f"已读未领取任务接手耗时不符：{read_to_start}ms，等待阈值 {lease_ms}ms",
+        )
+        return {
+            "namespace": namespace,
+            "outgoing": outgoing.identity,
+            "incoming": incoming.identity,
+            "delivery_before_stop": before,
+            "delivery_after_stop": after,
+            "handoff": "pending_idle_recovery" if wait_for_idle else "requeued_on_stop",
+            "pending_idle_threshold_ms": lease_ms,
+            "read_to_start_ms": read_to_start,
+            "stop_request_to_start_ms": started - before["observed_ms"],
+            "job": record,
+            "queue": await empty_queue(incoming),
+        }
 
 
 async def handoff(outgoing: Peer, incoming: Peer, label: str, *, kill: bool) -> dict[str, Any]:
@@ -280,17 +376,9 @@ async def exercise(
             post_rollback = await completed(
                 restored, post_id, restored, "restored", [(restored, 1, 100)]
             )
-            queue = await restored.call("queue")
-            require(
-                all(
-                    row["groups"] == ["workers"]
-                    and not any(
-                        row[key] for key in ("pending", "ready", "leases", "scheduled", "dead")
-                    )
-                    for row in queue
-                ),
-                f"回退后队列残留消息或索引：{queue}",
-            )
+            queue = await empty_queue(restored)
+    unclaimed_upgrade = await handoff_unclaimed_read(mode, old, new, env, wait_for_idle=True)
+    unclaimed_rollback = await handoff_unclaimed_read(mode, new, old, env, wait_for_idle=False)
     print(
         json.dumps(
             {
@@ -303,6 +391,7 @@ async def exercise(
                 "rollback": rollback,
                 "post_rollback": post_rollback,
                 "queue": queue,
+                "unclaimed_read": {"upgrade": unclaimed_upgrade, "rollback": unclaimed_rollback},
             },
             ensure_ascii=False,
         ),

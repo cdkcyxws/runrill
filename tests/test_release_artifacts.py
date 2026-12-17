@@ -20,12 +20,30 @@ def test_exact_version_and_directory(tmp_path):
     candidate_dir = tmp_path / "candidate"
     candidate_dir.mkdir()
     candidate = _wheel(candidate_dir, "0.1.0rc2")
-    with pytest.raises(FileNotFoundError, match="0.1.0rc2"):
+    with pytest.raises(ValueError, match="0.1.0rc2.*0.1.0rc1"):
         select_artifact(tmp_path, "0.1.0rc2")
-    _wheel(candidate_dir, "0.1.0rc1")
+    with pytest.raises(FileNotFoundError, match="0.1.0rc2"):
+        select_artifact(candidate_dir, "0.1.0rc2", sdist=True)
     artifact = select_artifact(candidate_dir, "0.1.0rc2")
     assert artifact.path == candidate
     assert artifact.digest == sha256(candidate)
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        "runrill-0.1.0rc1-py3-none-any.whl",
+        "runrill-0.1.0rc1.tar.gz",
+        "Runrill-invalid.whl",
+        "runrill-0.1.0rc2.zip",
+    ],
+)
+def test_rejects_mixed_or_invalid_artifacts(tmp_path, extra):
+    _wheel(tmp_path, "0.1.0rc2")
+    (tmp_path / extra).touch()
+    with pytest.raises(ValueError, match="命名无效") as error:
+        select_artifact(tmp_path, "0.1.0rc2")
+    assert extra in str(error.value)
 
 
 def test_rejects_wheel_renamed_to_expected_version(tmp_path):
