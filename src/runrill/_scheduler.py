@@ -12,12 +12,9 @@ from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from typing import Any, Literal
 
-from redis.exceptions import ClusterDownError, RedisClusterException, TryAgainError
-from redis.exceptions import ConnectionError as RedisConnectionError
-from redis.exceptions import TimeoutError as RedisTimeoutError
-
 from . import _scripts
 from ._app import Runrill
+from ._connection import REDIS_RETRY_ERRORS, is_redis_access_error
 from ._model import ConfigurationError, encode, identifier, positive
 
 logger = logging.getLogger("runrill.scheduler")
@@ -225,14 +222,9 @@ class Scheduler:
                     return
                 try:
                     await self._tick(entry)
-                except (
-                    RedisConnectionError,
-                    RedisTimeoutError,
-                    ClusterDownError,
-                    RedisClusterException,
-                    TryAgainError,
-                    OSError,
-                ):
+                except (*REDIS_RETRY_ERRORS, OSError) as exc:
+                    if is_redis_access_error(exc):
+                        raise
                     logger.warning("调度连接中断，将重新读取游标")
             try:
                 await asyncio.wait_for(self._stop.wait(), self.poll_interval)

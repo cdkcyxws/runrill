@@ -9,12 +9,10 @@ from hashlib import sha256
 from types import TracebackType
 from typing import Any, Concatenate, Generic, Literal, ParamSpec, Self, TypeVar, overload
 
-from redis.exceptions import ClusterDownError, RedisClusterException, ResponseError, TryAgainError
-from redis.exceptions import ConnectionError as RedisConnectionError
-from redis.exceptions import TimeoutError as RedisTimeoutError
+from redis.exceptions import ResponseError
 
 from . import _scripts
-from ._connection import Connection
+from ._connection import REDIS_RETRY_ERRORS, Connection, is_redis_access_error
 from ._model import (
     ConfigurationError,
     EnqueueOptions,
@@ -32,14 +30,6 @@ from ._model import (
     encode,
     identifier,
     positive,
-)
-
-_TRANSIENT = (
-    RedisConnectionError,
-    RedisTimeoutError,
-    ClusterDownError,
-    TryAgainError,
-    RedisClusterException,
 )
 
 P = ParamSpec("P")
@@ -127,13 +117,13 @@ class Job(Generic[R]):
         """顺序订阅，游标落后于保留窗口时返回最新快照。"""
         if type(after) is not int or after < 0:
             raise ValueError("游标需要非负整数")
-        db = await self.app._db()
         stream = self.app._keys(self.id)[7]
         while True:
             try:
                 status, revision, raw = await self._read("status", "revision", "progress")
                 latest = int(revision or b"0")
                 if latest > after:
+                    db = await self.app._db()
                     rows = await db.xrange(stream, min=f"({after}-0", max=f"{latest}-0", count=100)
                     if not rows or int(rows[0][0].split(b"-")[0]) != after + 1:
                         after = latest
@@ -146,7 +136,9 @@ class Job(Generic[R]):
                 if status in (b"succeeded", b"failed", b"cancelled"):
                     return
                 await asyncio.sleep(0.1)
-            except _TRANSIENT:
+            except REDIS_RETRY_ERRORS as exc:
+                if is_redis_access_error(exc):
+                    raise
                 await asyncio.sleep(0.25)
 
     async def result(self, timeout: float | None = None) -> R:  # noqa: ASYNC109
@@ -156,7 +148,9 @@ class Job(Generic[R]):
             while True:
                 try:
                     status, data = await self._read("status", "result")
-                except _TRANSIENT:
+                except REDIS_RETRY_ERRORS as exc:
+                    if is_redis_access_error(exc):
+                        raise
                     await asyncio.sleep(0.25)
                     continue
                 if status == b"succeeded":
@@ -189,7 +183,13 @@ class Task(Generic[P, R]):
         self.signature = inspect.signature(fn)
         params = list(self.signature.parameters.values())
         annotated = [
-            p for p in params if p.annotation in (TaskContext, "TaskContext", "runrill.TaskContext")
+            p
+            for p in params
+            if p.annotation is TaskContext
+            or (
+                isinstance(p.annotation, str)
+                and re.fullmatch(r"""(['"]?)(?:runrill\.)?TaskContext\1""", p.annotation)
+            )
         ]
         if context is None:
             context = bool(annotated)

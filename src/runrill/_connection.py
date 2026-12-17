@@ -4,17 +4,81 @@ from __future__ import annotations
 
 import asyncio
 import math
+import re
 from collections.abc import Mapping, Sequence
 from contextlib import AsyncExitStack
 from typing import Any
+from urllib.parse import unquote, urlsplit
 
 from redis.asyncio import Redis, RedisCluster
 from redis.asyncio.connection import SSLConnection, parse_url
 from redis.asyncio.retry import Retry
-from redis.asyncio.sentinel import Sentinel
+from redis.asyncio.sentinel import MasterNotFoundError, Sentinel
 from redis.backoff import NoBackoff
+from redis.exceptions import (
+    AuthenticationError,
+    AuthorizationError,
+    ClusterDownError,
+    NoPermissionError,
+    RedisClusterException,
+    ResponseError,
+    TryAgainError,
+)
+from redis.exceptions import ConnectionError as RedisConnectionError
+from redis.exceptions import TimeoutError as RedisTimeoutError
 
 from ._model import ConfigurationError
+
+_ACCESS_ERRORS = (AuthenticationError, AuthorizationError, NoPermissionError)
+REDIS_RETRY_ERRORS = (
+    RedisConnectionError,
+    RedisTimeoutError,
+    ClusterDownError,
+    TryAgainError,
+    RedisClusterException,
+)
+
+
+def is_redis_access_error(error: BaseException) -> bool:
+    # redis-py 包装 Cluster 发现错误，ACL 拒绝可能在内层隐式异常链上。
+    seen: set[int] = set()
+    while isinstance(error, RedisClusterException) and id(error) not in seen:
+        seen.add(id(error))
+        cause = error.__cause__
+        if cause is None and not error.__suppress_context__:
+            cause = error.__context__
+        if cause is None:
+            break
+        error = cause
+    return isinstance(error, _ACCESS_ERRORS)
+
+
+class _PrimarySentinel(Sentinel):
+    async def discover_master(self, service_name: str) -> tuple[str, int]:
+        # 保留发现节点返回的认证错误。redis-py 会将其转成 MasterNotFoundError 文本。
+        access_error: BaseException | None = None
+        answered = False
+        for index, sentinel in enumerate(self.sentinels):
+            try:
+                masters = await sentinel.sentinel_masters()
+            except _ACCESS_ERRORS as exc:
+                access_error = exc
+                continue
+            except (RedisConnectionError, RedisTimeoutError, ResponseError):
+                continue
+            if not isinstance(masters, dict):
+                raise ConfigurationError("Sentinel 返回了不兼容的主节点信息")
+            answered = True
+            state = masters.get(service_name)
+            if state and self.check_master_state(state, service_name):
+                self.sentinels[0], self.sentinels[index] = sentinel, self.sentinels[0]
+                forced_host = self._force_master_ip
+                host: str = forced_host if forced_host is not None else state["ip"]
+                port: int = state["port"]
+                return host, port
+        if not answered and access_error is not None:
+            raise access_error
+        raise MasterNotFoundError(f"No master found for {service_name!r}")
 
 
 def _check_protocol(options: Mapping[str, Any]) -> None:
@@ -102,9 +166,21 @@ class Connection:
             return
 
         try:
+            location = urlsplit(url)
+            if location.scheme in ("redis", "rediss") and location.path not in ("", "/"):
+                path = unquote(location.path)
+                if not re.fullmatch(r"/[0-9]+", path):
+                    raise ValueError
+                path_db = int(path[1:])
+            else:
+                path_db = 0
             parsed: dict[str, Any] = dict(parse_url(url))
+            if parsed.get("db", 0) < 0:
+                raise ValueError
         except (ValueError, TypeError):
             raise ConfigurationError("Redis URL 无效") from None
+        if cluster and path_db != 0:
+            raise ConfigurationError("Redis Cluster 仅支持 DB 0")
         if parsed.get("connection_class") is SSLConnection:
             del parsed["connection_class"]
             parsed["ssl"] = True
@@ -123,7 +199,7 @@ class Connection:
                 client = self._borrowed
                 if client is None:
                     if self._service is not None:
-                        sentinel = Sentinel(
+                        sentinel = _PrimarySentinel(
                             self._sentinels, sentinel_kwargs=self._discovery, **self._data
                         )
                         resources.push_async_callback(sentinel.aclose)
