@@ -11,6 +11,7 @@ from redis.exceptions import RedisClusterException, RedisError, ResponseError
 
 from . import _scripts
 from ._app import Runrill, TaskContext
+from ._connection import is_redis_access_error
 from ._model import InvalidPayload, decode, encode, positive
 
 logger = logging.getLogger("runrill.worker")
@@ -54,7 +55,7 @@ class Worker:
         self._running = False
         self._cursors: dict[int, bytes] = {}
         self._offsets: dict[tuple[int, str], int] = {}
-        self._record_warn_at: dict[tuple[int, str], float] = {}
+        self._record_warn_at: dict[tuple[int, str, str], float] = {}
         self._read_partitions: set[int] = set()
         self._deliveries: set[int] = set()
         self._pending: deque[Delivery] = deque()
@@ -67,7 +68,7 @@ class Worker:
 
     def _warn_record(self, p: int, operation: str, reason: str) -> None:
         now = asyncio.get_running_loop().time()
-        key = (p, operation)
+        key = (p, operation, reason)
         if now >= self._record_warn_at.get(key, 0):
             logger.warning("Redis 记录异常，分区 %d，操作 %s，原因 %s", p, operation, reason)
             self._record_warn_at[key] = now + 5
@@ -89,7 +90,10 @@ class Worker:
             await asyncio.sleep(min(0.5, self._lease / 3000))
             try:
                 valid = await db.eval(_scripts.HEARTBEAT, len(keys), *keys, *proof, self._lease)
-            except REDIS_ERRORS:
+            except REDIS_ERRORS as exc:
+                if is_redis_access_error(exc):
+                    handler.cancel()
+                    raise
                 self._warn("续租失败，等待重新确认")
                 continue
             if valid == 2:
@@ -129,6 +133,7 @@ class Worker:
         proof = (*request, fence)
         ctx = TaskContext(job_id, attempt, fence, token, self.app, proof)
         retries, retry_ms = 0, 0
+        pulse_access_error = None
         try:
             if version != b"1" or not raw:
                 raise InvalidPayload("版本不兼容")
@@ -155,24 +160,32 @@ class Worker:
                 status, result = "failed", "handler_cancelled"
             finally:
                 pulse.cancel()
-                await asyncio.gather(pulse, return_exceptions=True)
+                (pulse_result,) = await asyncio.gather(pulse, return_exceptions=True)
+                if isinstance(pulse_result, BaseException) and is_redis_access_error(pulse_result):
+                    pulse_access_error = pulse_result
         except InvalidPayload:
             status, result = "failed", "invalid_payload"
         except Exception:  # noqa: BLE001 - 用户异常仅保留错误码
             status, result = "failed", "handler_error"
+        if pulse_access_error is not None:
+            raise pulse_access_error
         if self._abandon:
             return
-        committed = await db.eval(
-            _scripts.FINISH,
-            len(keys),
-            *keys,
-            *proof,
-            status,
-            result,
-            self.app._ttl,
-            retries,
-            retry_ms,
-        )
+        try:
+            committed = await db.eval(
+                _scripts.FINISH,
+                len(keys),
+                *keys,
+                *proof,
+                status,
+                result,
+                self.app._ttl,
+                retries,
+                retry_ms,
+            )
+        except ResponseError as exc:
+            self._record_error(self.app.route.parse(job_id), "提交任务", exc)
+            return
 
         if not committed:
             self._warn("未持有有效租约，放弃提交")
@@ -200,9 +213,18 @@ class Worker:
     async def _requeue(self, item: Message, owner: str = "") -> None:
         job_id, mid, gen = item
         db = await self.app._db()
-        ready, job, *_ = self.app._keys(job_id)
+        ready, job, leases, *_ = self.app._keys(job_id)
         await db.eval(
-            _scripts.REQUEUE, 2, ready, job, job_id, mid, gen, owner, 0 if owner else self._lease
+            _scripts.REQUEUE,
+            3,
+            ready,
+            job,
+            leases,
+            job_id,
+            mid,
+            gen,
+            owner,
+            0 if owner else self._lease,
         )
 
     async def _due(
@@ -412,7 +434,9 @@ class Worker:
                         await self._requeue(item, self._owner)
                     else:
                         active.add(asyncio.create_task(self._execute(*item)))
-                except REDIS_ERRORS:
+                except REDIS_ERRORS as exc:
+                    if is_redis_access_error(exc):
+                        raise
                     self._warn("Redis 操作失败，将重新检查队列")
                     await self._pause(max(self.poll_interval, 0.1))
         finally:
@@ -424,7 +448,12 @@ class Worker:
                     self._abandon = bool(pending)
                     for t in pending:
                         t.cancel()
-                    await asyncio.gather(*active, return_exceptions=True)
+                    results = await asyncio.gather(*active, return_exceptions=True)
+                else:
+                    results = []
                 await self._retire()
+                for result in results:
+                    if isinstance(result, BaseException) and is_redis_access_error(result):
+                        raise result
             finally:
                 self._running = False

@@ -7,7 +7,63 @@ if not cfg then redis.call('SET', KEYS[1], ARGV[1]) end
 return 1
 """
 
-COMMON = """
+DECIMAL = """
+local MAX_INTEGER = 9007199254740991
+local MAX_GENERATION = 9999999999
+local function decimal(value, minimum, maximum)
+    if not value or #value > 16 or not string.match(value, '^%d+$')
+            or (#value > 1 and string.sub(value, 1, 1) == '0') then return nil end
+    local number = tonumber(value)
+    if number >= minimum and number <= maximum then return number end
+end
+"""
+
+MESSAGE_LINK = (
+    DECIMAL
+    + """
+local function terminal_state(state)
+    return state == 'succeeded' or state == 'failed' or state == 'cancelled'
+end
+local function sid_part(value)
+    return (#value == 1 or string.sub(value, 1, 1) ~= '0')
+        and (#value < 20 or (#value == 20 and value <= '18446744073709551615'))
+end
+local function stream_message(stream, mid, id, gen)
+    if not mid or not decimal(gen, 1, MAX_GENERATION) then return nil end
+    local ms, seq = string.match(mid, '^(%d+)%-(%d+)$')
+    if not ms or not sid_part(ms) or not sid_part(seq) then return nil end
+    local rows = redis.call('XRANGE', stream, mid, mid, 'COUNT', 1)
+    if #rows == 0 then return false end
+    local fields = rows[1][2]
+    local job_id, generation = false, false
+    for i = 1, #fields, 2 do
+        if fields[i] == 'id' then
+            if job_id then return nil end
+            job_id = fields[i + 1]
+        elseif fields[i] == 'gen' then
+            if generation then return nil end
+            generation = fields[i + 1]
+        end
+    end
+    if job_id == id and generation == gen then return true end
+end
+local function stale_message(stream, job, id, mid, gen, state, current_mid, current_gen)
+    local message = stream_message(stream, mid, id, gen)
+    if message ~= true then return message end
+    if terminal_state(state) or (not state and redis.call('EXISTS', job) == 0) then
+        return true
+    end
+    if (state == 'queued' or state == 'running') and current_mid ~= mid
+            and stream_message(stream, current_mid, id, current_gen) then
+        return true
+    end
+end
+"""
+)
+
+COMMON = (
+    MESSAGE_LINK
+    + """
 local ready, job, leases, scheduled, dlq, history, idem, events = unpack(KEYS)
 local types = {'stream', 'hash', 'zset', 'zset', 'zset', 'list', 'string', 'stream'}
 for i, kind in ipairs(types) do
@@ -23,10 +79,15 @@ local function ack(mid)
     redis.call('XACK', ready, 'workers', mid)
     redis.call('XDEL', ready, mid)
 end
-local function record(reason)
-    local data = {attempt=tonumber(field('attempt')), fence=tonumber(field('fence')),
-        started=tonumber(field('started')), finished=now, reason=reason}
-    redis.call('RPUSH', history, cjson.encode(data))
+local function history_entry(reason)
+    local attempt = decimal(field('attempt'), 1, MAX_INTEGER)
+    local fence = decimal(field('fence'), 1, MAX_INTEGER)
+    local started = decimal(field('started'), 1, MAX_INTEGER)
+    if not attempt or not fence or not started then return nil end
+    return cjson.encode({attempt=attempt, fence=fence, started=started, finished=now, reason=reason})
+end
+local function record(entry)
+    redis.call('RPUSH', history, entry)
     redis.call('LTRIM', history, -100, -1)
 end
 local function queue(id, gen)
@@ -40,11 +101,8 @@ end
 local function broken(id)
     return field('idem') ~= '' and not linked(id)
 end
-local function terminal(id, status, result, ttl)
-    local mid = field('mid')
-    if field('status') == 'running' then
-        record(status == 'succeeded' and status or result)
-    end
+local function terminal(id, status, result, ttl, mid, entry)
+    if entry then record(entry) end
     redis.call('HSET', job, 'status', status, 'result', result, 'finished', now)
     redis.call('HDEL', job, 'owner', 'token', 'until')
     redis.call('ZREM', leases, id)
@@ -57,12 +115,16 @@ local function terminal(id, status, result, ttl)
     if mid then ack(mid) end
 end
 local function owns()
-    return field('status') == 'running' and field('mid') == ARGV[2]
-        and field('gen') == ARGV[3] and field('owner') == ARGV[4]
-        and field('token') == ARGV[5] and field('fence') == ARGV[6]
-        and tonumber(field('until')) > now
+    local proof = redis.call('HMGET', job, 'status', 'mid', 'gen', 'owner', 'token', 'fence', 'until')
+    if proof[1] ~= 'running' or proof[2] ~= ARGV[2] or proof[3] ~= ARGV[3]
+            or proof[4] ~= ARGV[4] or proof[5] ~= ARGV[5] or proof[6] ~= ARGV[6] then
+        return false
+    end
+    local expires = decimal(proof[7], 1, MAX_INTEGER)
+    return expires and expires > now
 end
 """
+)
 
 ENQUEUE = (
     COMMON
@@ -97,18 +159,32 @@ CLAIM = (
     COMMON
     + """
 local id, mid, gen, owner, token, lease = unpack(ARGV)
-if field('mid') ~= mid or field('gen') ~= gen then ack(mid) return nil end
-if field('status') == 'running' then
-    redis.call('ZADD', leases, field('until'), id)
+local current = redis.call('HMGET', job, 'status', 'mid', 'gen')
+local state, current_mid, current_gen = unpack(current)
+if (state ~= 'queued' and state ~= 'running') or current_mid ~= mid or current_gen ~= gen then
+    local stale = stale_message(ready, job, id, mid, gen, state, current_mid, current_gen)
+    if stale == nil then return redis.error_reply('BADRECORD invalid message reference') end
+    if stale then ack(mid) end
     return nil
 end
-if field('status') ~= 'queued' then return nil end
+if not decimal(gen, 1, MAX_GENERATION) then
+    return redis.error_reply('BADRECORD invalid message generation')
+end
+if state == 'running' then
+    local expires = decimal(field('until'), 1, MAX_INTEGER)
+    if not expires then return redis.error_reply('BADRECORD invalid lease fields') end
+    redis.call('ZADD', leases, expires, id)
+    return nil
+end
 if broken(id) then
-    terminal(id, 'failed', 'invalid_index', ARGV[7])
+    if not stream_message(ready, mid, id, gen) then
+        return redis.error_reply('BADRECORD invalid message reference')
+    end
+    terminal(id, 'failed', 'invalid_index', ARGV[7], mid)
     return nil
 end
-local fence = tonumber(field('fence'))
-local attempt = tonumber(field('attempt'))
+local fence = decimal(field('fence'), 0, MAX_INTEGER - 1)
+local attempt = decimal(field('attempt'), 0, MAX_INTEGER - 1)
 if not fence or not attempt then return redis.error_reply('BADRECORD invalid attempt fields') end
 fence = fence + 1
 attempt = attempt + 1
@@ -136,23 +212,30 @@ FINISH = (
     + """
 if not owns() then return 0 end
 local id, status, result, ttl = ARGV[1], ARGV[7], ARGV[8], ARGV[9]
-local retries = tonumber(field('retries') or '0')
-if field('cancel') then
-    terminal(id, 'cancelled', 'cancelled', ttl)
-elseif status == 'failed' and (result == 'handler_error' or result == 'timeout')
+local mid, gen = ARGV[2], ARGV[3]
+if not stream_message(ready, mid, id, gen) then
+    return redis.error_reply('BADRECORD invalid message reference')
+end
+local retries = decimal(field('retries') or '0', 0, 50)
+if not retries then return redis.error_reply('BADRECORD invalid retry fields') end
+if field('cancel') then status, result = 'cancelled', 'cancelled' end
+local entry = history_entry(status == 'succeeded' and status or result)
+if not entry then return redis.error_reply('BADRECORD invalid history fields') end
+if status == 'failed' and (result == 'handler_error' or result == 'timeout')
         and retries < tonumber(ARGV[10] or '0') then
     local delay = math.min(86400000, tonumber(ARGV[11]) * 2 ^ retries)
     local due = now + delay
-    local gen = tonumber(field('gen')) + 1
-    record(result)
+    local next_gen = tonumber(gen) + 1
+    if next_gen > MAX_GENERATION then return redis.error_reply('BADRECORD invalid generation') end
+    record(entry)
     redis.call('ZADD', scheduled, due, id)
     redis.call('ZREM', leases, id)
     redis.call('HSET', job, 'status', 'retry_wait', 'due', due,
-        'gen', gen, 'retries', retries + 1)
+        'gen', next_gen, 'retries', retries + 1)
     redis.call('HDEL', job, 'mid', 'owner', 'token', 'until')
-    ack(ARGV[2])
+    ack(mid)
 else
-    terminal(id, status, result, ttl)
+    terminal(id, status, result, ttl, mid, entry)
 end
 return 1
 """
@@ -162,31 +245,43 @@ RECOVER = (
     COMMON
     + """
 local id, ttl = unpack(ARGV)
-if field('status') ~= 'running' then
-    redis.call('ZREM', leases, id)
-    return 0
+local fields = redis.call('HMGET', job, 'status', 'until', 'lost', 'gen', 'mid')
+local state, expires_value, lost_value, generation, mid = unpack(fields)
+if state ~= 'running' then
+    if state == 'queued' or state == 'scheduled' or state == 'retry_wait' or terminal_state(state) then
+        redis.call('ZREM', leases, id)
+        return 0
+    end
+    return redis.error_reply('BADRECORD invalid lease state')
 end
-local expires = tonumber(field('until'))
-local lost = tonumber(field('lost'))
-local gen = tonumber(field('gen'))
-local mid = field('mid')
-if not expires or not lost or not gen or not mid or not string.match(mid, '^%d+%-%d+$') then
+local expires = decimal(expires_value, 1, MAX_INTEGER)
+local lost = decimal(lost_value, 0, 3)
+local gen = decimal(generation, 1, MAX_GENERATION)
+if not expires or not lost or not gen then
     return redis.error_reply('BADRECORD invalid lease fields')
 end
+if not stream_message(ready, mid, id, generation) then
+    return redis.error_reply('BADRECORD invalid message reference')
+end
 if expires > now then
-    redis.call('ZADD', leases, field('until'), id)
+    redis.call('ZADD', leases, expires, id)
     return 0
 end
+local status, reason = 'failed', 'lease_expired'
 if field('cancel') then
-    terminal(id, 'cancelled', 'cancelled', ttl)
+    status, reason = 'cancelled', 'cancelled'
 elseif broken(id) then
-    terminal(id, 'failed', 'invalid_index', ttl)
-elseif lost >= 3 then
-    terminal(id, 'failed', 'lease_expired', ttl)
+    reason = 'invalid_index'
+end
+local entry = history_entry(reason)
+if not entry then return redis.error_reply('BADRECORD invalid history fields') end
+if status == 'cancelled' or reason == 'invalid_index' or lost == 3 then
+    terminal(id, status, reason, ttl, mid, entry)
 else
-    record('lease_expired')
+    if gen == MAX_GENERATION then return redis.error_reply('BADRECORD invalid generation') end
+    record(entry)
     queue(id, gen + 1)
-    redis.call('HINCRBY', job, 'lost', 1)
+    redis.call('HSET', job, 'lost', lost + 1)
     redis.call('HDEL', job, 'owner', 'token', 'until')
     redis.call('ZREM', leases, id)
     ack(mid)
@@ -199,14 +294,17 @@ PROMOTE = (
     COMMON
     + """
 local id = ARGV[1]
-if field('status') ~= 'scheduled' and field('status') ~= 'retry_wait' then
-    redis.call('ZREM', scheduled, id)
-    return 0
+local fields = redis.call('HMGET', job, 'status', 'due', 'gen')
+local state, due_value, gen = unpack(fields)
+if state ~= 'scheduled' and state ~= 'retry_wait' then
+    if state == 'queued' or state == 'running' or terminal_state(state) then
+        redis.call('ZREM', scheduled, id)
+        return 0
+    end
+    return redis.error_reply('BADRECORD invalid schedule state')
 end
-local due = tonumber(field('due'))
-local gen = field('gen')
-if not due or not gen or not string.match(gen, '^%d+$')
-        or string.len(gen) > 10 or tonumber(gen) == 0 then
+local due = decimal(due_value, 1, MAX_INTEGER)
+if not due or not decimal(gen, 1, MAX_GENERATION) then
     return redis.error_reply('BADRECORD invalid schedule fields')
 end
 if due > now then
@@ -223,14 +321,23 @@ CANCEL = (
     COMMON
     + """
 local state = field('status')
-if not state then return -1 end
+if not state and redis.call('EXISTS', job) == 0 then return -1 end
 if field('v') ~= '1' then return -2 end
 if state == 'running' then
     redis.call('HSET',job,'cancel',1)
-elseif state == 'scheduled' or state == 'queued' or state == 'retry_wait' then
+elseif state == 'queued' then
+    local mid, gen = field('mid'), field('gen')
+    if not stream_message(ready, mid, ARGV[1], gen) then
+        return redis.error_reply('BADRECORD invalid message reference')
+    end
+    terminal(ARGV[1], 'cancelled', 'cancelled', ARGV[2], mid)
+elseif state == 'scheduled' or state == 'retry_wait' then
+    if field('mid') then return redis.error_reply('BADRECORD invalid message reference') end
     terminal(ARGV[1], 'cancelled', 'cancelled', ARGV[2])
-else
+elseif terminal_state(state) then
     return 0
+else
+    return redis.error_reply('BADRECORD invalid cancellation state')
 end
 return 1
 """
@@ -254,8 +361,10 @@ redis.call('XACK', KEYS[1], 'workers', ARGV[1])
 return redis.call('XDEL', KEYS[1], ARGV[1])
 """
 
-REQUEUE = """
-local stream, job = unpack(KEYS)
+REQUEUE = (
+    MESSAGE_LINK
+    + """
+local stream, job, leases = unpack(KEYS)
 local id, mid, gen, owner, idle = unpack(ARGV)
 local entries = redis.call('XPENDING', stream, 'workers', mid, mid, 1)
 local entry = entries[1]
@@ -263,8 +372,23 @@ if not entry or (owner ~= '' and entry[2] ~= owner) or entry[3] < tonumber(idle)
     return 0
 end
 local current = redis.call('HMGET', job, 'status', 'mid', 'gen')
-if current[2] == mid then
-    if current[1] ~= 'queued' or current[3] ~= gen then return 0 end
+local state, current_mid, current_gen = unpack(current)
+if (state ~= 'queued' and state ~= 'running') or current_mid ~= mid or current_gen ~= gen then
+    local stale = stale_message(stream, job, id, mid, gen, state, current_mid, current_gen)
+    if stale == nil then return redis.error_reply('BADRECORD invalid message reference') end
+    if not stale then return 0 end
+else
+    if not stream_message(stream, mid, id, gen) then
+        return redis.error_reply('BADRECORD invalid message reference')
+    end
+    if state == 'running' then
+        if owner == '' then
+            local expires = decimal(redis.call('HGET', job, 'until'), 1, MAX_INTEGER)
+            if not expires then return redis.error_reply('BADRECORD invalid lease fields') end
+            redis.call('ZADD', leases, 'NX', expires, id)
+        end
+        return 0
+    end
     local replacement = redis.call('XADD', stream, '*', 'id', id, 'gen', gen)
     redis.call('HSET', job, 'mid', replacement)
 end
@@ -272,6 +396,7 @@ redis.call('XACK', stream, 'workers', mid)
 redis.call('XDEL', stream, mid)
 return 1
 """
+)
 
 SERVER_TIME = """
 local t = redis.call('TIME')
