@@ -50,7 +50,16 @@ def is_redis_access_error(error: BaseException) -> bool:
         if cause is None:
             break
         error = cause
-    return isinstance(error, _ACCESS_ERRORS)
+    # Redis 把 Lua 内部 ACL 拒绝编码为 ERR，redis-py 将其解析为 ResponseError。
+    return isinstance(error, _ACCESS_ERRORS) or (
+        isinstance(error, ResponseError)
+        and re.match(
+            r"ACL failure in script: (?:User .+ has no permissions to run the '[^']+' command"
+            r"|No permissions to access a (?:key|channel))(?: script: |$)",
+            str(error),
+        )
+        is not None
+    )
 
 
 class _PrimarySentinel(Sentinel):
