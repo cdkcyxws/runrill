@@ -42,6 +42,11 @@ DOCUMENTS = {
     "docs/operations.en.md",
 }
 LICENSE_HASH = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+README_EXTERNAL_LINKS = {
+    "https://github.com/cdkcyxws/runrill/wiki",
+    "https://github.com/cdkcyxws/runrill/wiki/Home-zh",
+    "https://pypi.org/project/runrill/",
+}
 
 
 def require(valid: bool, message: str) -> None:
@@ -74,15 +79,16 @@ def check_readme(name: str, data: bytes) -> None:
 
     # 使用归档文件清单进行区分大小写的检查，不依赖本机文件系统或外网。
     prefix = "https://github.com/cdkcyxws/runrill/blob/main/"
-    invalid = parser.urls - {prefix + path for path in DOCUMENTS}
-    require(not invalid, f"{name} 含非 GitHub 绝对链接或无效文件路径：{sorted(invalid)}")
+    allowed = {prefix + path for path in DOCUMENTS} | README_EXTERNAL_LINKS
+    invalid = parser.urls - allowed
+    require(not invalid, f"{name} 含未允许的链接或无效文件路径：{sorted(invalid)}")
 
     required = {"LICENSE", "examples/quickstart.py", "examples/jobs.py"}
     if name == "README.md":
         required.update({"README.zh-CN.md", "docs/operations.en.md"})
     else:
         required.update({"README.md", "docs/operations.md"})
-    missing = {prefix + path for path in required} - parser.urls
+    missing = ({prefix + path for path in required} | README_EXTERNAL_LINKS) - parser.urls
     require(not missing, f"{name} 缺少链接：{sorted(missing)}")
 
 
@@ -147,6 +153,7 @@ def check_metadata(data: bytes, project: dict[str, Any]) -> None:
         "License-File: LICENSE",
         "Requires-Dist: redis>=8.1,<9",
         "Requires-Python: >=3.11",
+        "Project-URL: Documentation, https://github.com/cdkcyxws/runrill/wiki",
         "Project-URL: Repository, https://github.com/cdkcyxws/runrill",
         "Description-Content-Type: text/markdown",
         "Keywords: " + ",".join(project["keywords"]),

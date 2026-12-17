@@ -63,7 +63,6 @@ async def test_acl_scope_and_logs(caplog):
         "xgroup|create",
         "xgroup|delconsumer",
         "xreadgroup",
-        "xautoclaim",
         "xack",
         "xadd",
         "xdel",
@@ -112,6 +111,8 @@ async def test_acl_scope_and_logs(caplog):
                 finally:
                     worker.stop()
                     await runner
+                stream = app._keys(job.id)[0]
+                assert not await admin.xinfo_consumers(stream, "workers")
                 assert job.id in caplog.text
                 assert "private-" not in caplog.text and secret not in caplog.text
         finally:

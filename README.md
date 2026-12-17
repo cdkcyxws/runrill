@@ -1,30 +1,32 @@
 # Runrill
 
-[简体中文](https://github.com/cdkcyxws/runrill/blob/main/README.zh-CN.md) · [Operations](https://github.com/cdkcyxws/runrill/blob/main/docs/operations.en.md) · [Examples](https://github.com/cdkcyxws/runrill/blob/main/examples/quickstart.py)
+[简体中文](https://github.com/cdkcyxws/runrill/blob/main/README.zh-CN.md) · [English Wiki](https://github.com/cdkcyxws/runrill/wiki) · [中文 Wiki](https://github.com/cdkcyxws/runrill/wiki/Home-zh) · [Operations](https://github.com/cdkcyxws/runrill/blob/main/docs/operations.en.md)
 
-Runrill is a native asyncio task queue built on Redis Streams. Register an async function, enqueue JSON input, and follow a job from another process using its ID. Workers keep a lease while the function runs. A new worker can recover unfinished jobs after a crash.
+Runrill is a native `asyncio` task queue for long-running jobs on Redis Streams. Enqueue an async function’s JSON arguments, then use the job ID to watch progress and read its result from another process. Workers renew execution leases so another worker can recover unfinished jobs after a crash. Delivery is at least once within the retained Redis dataset. Make external effects idempotent because a job can run more than once.
 
-**0.1.0rc2 is a release candidate.** Use a dedicated test Redis instance for evaluation. The only direct runtime dependency is redis-py.
+## Install and run a job
 
-## Run a job
+Install [Runrill from PyPI](https://pypi.org/project/runrill/) in a Python 3.11+ virtual environment. The only direct runtime dependency is redis-py.
 
-From a source checkout with uv and Redis on `127.0.0.1:6379`, run the following commands. The example also accepts a standalone URL in `RUNRILL_REDIS_URL`.
-
-```text
-uv sync --locked
-uv run python examples/quickstart.py
+```sh
+python -m pip install runrill
 ```
 
-To install the candidate into an active virtual environment from a local wheel, use `python -m pip install ./dist/runrill-0.1.0rc2-py3-none-any.whl`.
+Upgrading from `0.1.0rc2`? Once `0.1.0` is available on your package index, run `python -m pip install --upgrade runrill` and follow the [rolling upgrade guide](https://github.com/cdkcyxws/runrill/blob/main/docs/operations.en.md). If your index still lists only prereleases, you can try the demo with `python -m pip install runrill==0.1.0rc2`.
+
+Save the following as `demo.py` and run `python demo.py`. It uses a dedicated test Redis at `127.0.0.1:6379` by default. Set `RUNRILL_REDIS_URL` for another standalone test instance. For a source checkout, see [examples/quickstart.py](https://github.com/cdkcyxws/runrill/blob/main/examples/quickstart.py).
 
 ```python
 import asyncio
+import os
+from uuid import uuid4
 
 from runrill import Runrill, TaskContext, Worker
 
 
 async def main() -> None:
-    async with Runrill("redis://127.0.0.1:6379/0", namespace="demo") as app:
+    url = os.getenv("RUNRILL_REDIS_URL", "redis://127.0.0.1:6379/0")
+    async with Runrill(url, namespace=uuid4().hex) as app:
 
         @app.task(timeout=30, max_retries=2)
         async def total(ctx: TaskContext, numbers: list[int]) -> int:
@@ -37,18 +39,20 @@ async def main() -> None:
         runner = asyncio.create_task(worker.run())
         try:
             job = await total.enqueue([10, 20, 12])
-            async for update in job.watch():
-                print(update.revision, update.percent, update.stage)
+            async with asyncio.timeout(10):
+                async for update in job.watch():
+                    print(f"{update.percent:g}%")
             print(await job.result(timeout=10))
         finally:
             worker.stop()
             await runner
 
 
-asyncio.run(main())
+if __name__ == "__main__":
+    asyncio.run(main())
 ```
 
-The two progress updates are followed by `42`. The first parameter is injected when it is annotated as `TaskContext`. Functions without context work too. Keep CPU-intensive work off the event loop so other tasks and lease renewals can run.
+The output is `25%`, `100%` and `42` on separate lines. The handler reports both progress updates explicitly with `ctx.update_progress()`. It can still fail after reporting `100%`. Use `job.result()` to confirm success and get the return value. Runrill injects the first parameter when it is annotated as `TaskContext`. Handlers can omit it when they need no context. Keep CPU-intensive work off the event loop so other tasks and lease renewals can run.
 
 ## Separate the producer and workers
 

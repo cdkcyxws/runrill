@@ -1,30 +1,32 @@
 # Runrill
 
-[English](https://github.com/cdkcyxws/runrill/blob/main/README.md) · [部署和运维](https://github.com/cdkcyxws/runrill/blob/main/docs/operations.md) · [完整示例](https://github.com/cdkcyxws/runrill/blob/main/examples/quickstart.py)
+[English](https://github.com/cdkcyxws/runrill/blob/main/README.md) · [中文 Wiki](https://github.com/cdkcyxws/runrill/wiki/Home-zh) · [English Wiki](https://github.com/cdkcyxws/runrill/wiki) · [部署和运维](https://github.com/cdkcyxws/runrill/blob/main/docs/operations.md)
 
-Runrill 是基于 Redis Streams 的原生 asyncio 任务队列。注册异步函数后，生产者可以投递 JSON 参数，其他进程凭任务编号订阅进度并获取结果。Worker 运行期间续租，进程退出后，其他 Worker 可以回收未完成的任务。
+Runrill 是基于 Redis Streams 的原生 `asyncio` 任务队列，适合需要跟踪进度的长任务。投递异步函数的 JSON 参数后，其他进程可凭任务编号订阅进度并获取结果。Worker 执行期间续租，崩溃后由接手的 Worker 回收未完成任务。只要 Redis 数据集得以保留，队列采用至少一次投递。同一任务可能重复执行，外部副作用需要业务幂等保护。
 
-**0.1.0rc2 是发行候选。** 建议使用专用测试实例验证。唯一直接运行依赖为 redis-py。
+## 安装并运行第一个任务
 
-## 运行第一个任务
+在 Python 3.11+ 虚拟环境中从 [PyPI 安装 Runrill](https://pypi.org/project/runrill/)。唯一直接运行依赖为 redis-py。
 
-在源码目录中执行以下命令。示例默认连接 `127.0.0.1:6379` 的单机 Redis，也可通过环境变量 `RUNRILL_REDIS_URL` 指定单机 URL。
-
-```text
-uv sync --locked
-uv run python examples/quickstart.py
+```sh
+python -m pip install runrill
 ```
 
-若已取得候选 wheel，在激活的虚拟环境中执行 `python -m pip install ./dist/runrill-0.1.0rc2-py3-none-any.whl`。
+从 `0.1.0rc2` 升级时，请在软件源提供 `0.1.0` 后运行 `python -m pip install --upgrade runrill`，并参考[滚动升级指引](https://github.com/cdkcyxws/runrill/blob/main/docs/operations.md)。如果软件源暂时只有预发行版，可用 `python -m pip install runrill==0.1.0rc2` 体验下方示例。
+
+将下方代码保存为 `demo.py`，运行 `python demo.py`。默认使用 `127.0.0.1:6379` 的专用测试 Redis，可用 `RUNRILL_REDIS_URL` 指定其他单机测试地址。从源码运行可参考 [examples/quickstart.py](https://github.com/cdkcyxws/runrill/blob/main/examples/quickstart.py)。
 
 ```python
 import asyncio
+import os
+from uuid import uuid4
 
 from runrill import Runrill, TaskContext, Worker
 
 
 async def main() -> None:
-    async with Runrill("redis://127.0.0.1:6379/0", namespace="demo") as app:
+    url = os.getenv("RUNRILL_REDIS_URL", "redis://127.0.0.1:6379/0")
+    async with Runrill(url, namespace=uuid4().hex) as app:
 
         @app.task(timeout=30, max_retries=2)
         async def total(ctx: TaskContext, numbers: list[int]) -> int:
@@ -37,18 +39,20 @@ async def main() -> None:
         runner = asyncio.create_task(worker.run())
         try:
             job = await total.enqueue([10, 20, 12])
-            async for update in job.watch():
-                print(update.revision, update.percent, update.stage)
+            async with asyncio.timeout(10):
+                async for update in job.watch():
+                    print(f"{update.percent:g}%")
             print(await job.result(timeout=10))
         finally:
             worker.stop()
             await runner
 
 
-asyncio.run(main())
+if __name__ == "__main__":
+    asyncio.run(main())
 ```
 
-先输出两个进度事件，随后输出 `42`。首个位置参数标注 `TaskContext` 时会自动注入上下文。普通任务可以省略上下文。请把 CPU 密集处理放到独立执行环境，以免阻塞事件循环和心跳。
+程序逐行输出 `25%`、`100%`、`42`。处理函数通过 `ctx.update_progress()` 主动上报两次进度，达到 `100%` 后仍可能失败。请以 `job.result()` 为准，确认成功并获取返回值。首个位置参数标注 `TaskContext` 时会自动注入上下文。普通任务可以省略上下文。请把 CPU 密集处理放到独立执行环境，以免阻塞事件循环和心跳。
 
 ## 把生产者和 Worker 拆成不同进程
 
